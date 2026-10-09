@@ -1,0 +1,34 @@
+# Copyright (c) 2026 MariaDB Foundation
+# Copyright (c) 2026 Frederic Descamps
+# SPDX-License-Identifier: GPL-2.0-only
+
+SELECT PLUGIN_NAME, PLUGIN_STATUS, PLUGIN_TYPE
+  FROM INFORMATION_SCHEMA.PLUGINS
+  WHERE PLUGIN_NAME = 'MARINA_CATALOG';
+
+SHOW COLUMNS FROM INFORMATION_SCHEMA.MARINA_CATALOG;
+SELECT COUNT(*) FROM INFORMATION_SCHEMA.MARINA_CATALOG;
+SHOW STATUS LIKE 'marina_message';
+SHOW VARIABLES LIKE 'marina_%';
+SELECT PLUGIN_NAME, PLUGIN_TYPE
+  FROM INFORMATION_SCHEMA.PLUGINS
+  WHERE PLUGIN_NAME LIKE 'marina_%' AND PLUGIN_TYPE = 'FUNCTION'
+  ORDER BY PLUGIN_NAME;
+
+--error ER_UNKNOWN_ERROR
+SELECT marina_install('vmstat');
+SHOW STATUS LIKE 'marina_message';
+
+--error ER_UNKNOWN_ERROR
+SELECT marina_update('vmstat');
+--error ER_UNKNOWN_ERROR
+SELECT marina_uninstall('vmstat');
+
+--error ER_UNKNOWN_ERROR
+SELECT marina_install('vmstat', 'community');
+
+--error ER_UNKNOWN_ERROR
+SELECT marina_install('vmstat', NULL);
+
+--error ER_UNKNOWN_ERROR
+SELECT marina_install('vmstat', '');

@@ -1,0 +1,273 @@
+# Marina MariaDB plugin - mariadb-plugin-marina
+
+![mariadb-plugin-marina](logo/marina_logo.png)
+
+`marina` is the self-service MariaDB plugin of Marina. It reads one or more
+signed plugin catalogs, shows them in `INFORMATION_SCHEMA.MARINA_CATALOG`, and
+lets a privileged user install, update, and uninstall plugins from SQL:
+
+```sql
+SELECT NAME, PLUGIN_VERSION, INSTALLED, COMPATIBLE FROM information_schema.MARINA_CATALOG;
+SELECT marina_install('disk_size_info');
+```
+
+Every catalog is verified with Minisign against a public key you trust locally,
+and every download is checked against the SHA-256 recorded in that signed
+catalog before anything is written to the plugin directory.
+
+Marina has two MariaDB modules:
+
+| Module | Use it when | Catalogs come from |
+| --- | --- | --- |
+| `marina` (this plugin) | the server manages its own plugins | `[marina:name]` sections in the server's option files |
+| [`marina_agent`](https://github.com/lefred/mariadb-plugin-marina-agent) | servers are managed centrally from Marina Server | assignments made in Marina Server |
+
+The two modules are mutually exclusive on a server: both register
+`INFORMATION_SCHEMA.MARINA_CATALOG`.
+
+Catalogs are typically published by [Marina Server](https://github.com/lefred/marina_server),
+but any HTTPS location serving a signed `catalog.json` works.
+
+> **Status:** beta (`0.1.1`). Only MariaDB builds from a catalog are
+> used; entries built for MySQL are ignored.
+
+## Quick start
+
+1. **Install the plugin library.** Download the build for your MariaDB version
+   from the [releases](https://github.com/lefred/mariadb-plugin-marina/releases)
+   and copy `marina.so` into the server's plugin directory:
+
+   ```sql
+   SELECT @@plugin_dir;
+   ```
+
+2. **Trust a catalog.** Obtain the catalog's Minisign public key through a
+   channel you trust, and install it where only root can change it:
+
+   ```sh
+   sudo install -d -o root -g root -m 0755 /etc/marina
+   sudo install -o root -g root -m 0644 catalog.pub /etc/marina/community.pub
+   ```
+
+3. **Declare the repository** in a file the server reads, for example
+   `/etc/my.cnf.d/marina.cnf`:
+
+   ```ini
+   [marina:community]
+   catalog_url=https://marina.example.com/catalog.json
+   trusted_key_file=/etc/marina/community.pub
+   ```
+
+4. **Load the plugin**, either once from SQL:
+
+   ```sql
+   INSTALL SONAME 'marina';
+   ```
+
+   or permanently from the server configuration:
+
+   ```ini
+   [mariadb]
+   plugin_load_add=marina
+   ```
+
+5. **Browse and install:**
+
+   ```sql
+   SHOW STATUS LIKE 'marina_message';
+   SELECT NAME, CATALOG, PLUGIN_VERSION, PLUGIN_TYPES, COMPATIBLE
+     FROM information_schema.MARINA_CATALOG
+    WHERE COMPATIBLE = 'YES';
+   SELECT marina_install('disk_size_info');
+   ```
+
+## Configuring repositories
+
+Each repository is a `[marina:NAME]` section. `NAME` becomes the value of the
+`CATALOG` column and the optional repository argument of the SQL functions.
+
+| Option | Required | Meaning |
+| --- | --- | --- |
+| `catalog_url` | yes | HTTPS URL of `catalog.json`. The signature is fetched from the same URL with `.minisig` appended. |
+| `trusted_key_file` | yes | Absolute path of the Minisign public key that must have signed this catalog. |
+| `enabled` | no | `1`/`on`/`true`/`yes` (default) or `0`/`off`/`false`/`no`. Disabled repositories are skipped. |
+
+Several repositories can be configured side by side, each with its own key:
+
+```ini
+[marina:community]
+catalog_url=https://marina.mariadb.org:8443/catalog.json
+trusted_key_file=/etc/marina/community.pub
+
+[marina:internal]
+catalog_url=https://plugins.corp.example/catalog.json
+trusted_key_file=/etc/marina/internal.pub
+enabled=1
+```
+
+Sections are read from the same option files as the server: the file given
+with `--defaults-file` when one is used, otherwise the system `my.cnf`,
+`$MARIADB_HOME/my.cnf` (or `$MYSQL_HOME/my.cnf`), the `--defaults-extra-file`,
+and `~/.my.cnf`. `!include` and `!includedir` are followed; included
+directories are read in name order and only `*.cnf` files are used. Like the
+server itself, Marina skips world-writable option files. Unknown
+options inside a `[marina:...]` section are rejected so typos are not silently
+ignored. Nothing is read when the server runs with `--no-defaults`.
+
+Repository files are read on every refresh, so a new or changed repository
+takes effect after the next `SET GLOBAL marina_refresh=ON`.
+
+## SQL reference
+
+### `INFORMATION_SCHEMA.MARINA_CATALOG`
+
+One row per build in the loaded catalogs.
+
+| Column | Description |
+| --- | --- |
+| `NAME` | Plugin name, as used by the SQL functions. |
+| `CATALOG` | Repository (`[marina:NAME]`) the build comes from. |
+| `REPOSITORY` | Source repository URL of the plugin. |
+| `PLUGIN_VERSION` | Version published in the catalog. |
+| `INSTALLED` | `YES` when the library exists in the plugin directory. |
+| `LOADED` | `YES` when the server currently has the library loaded. |
+| `INSTALLED_VERSION` | Version recorded at installation, or reported by the loaded plugin. |
+| `PLUGIN_TYPES` | Plugin types; taken from the loaded plugin when it is loaded. |
+| `LICENSE`, `MATURITY` | From the loaded plugin when loaded, otherwise from the catalog. |
+| `DESCRIPTION` | Catalog description. |
+| `MARIADB_VERSION` | MariaDB version the build targets, or `any`. |
+| `ARCHITECTURE` | CPU architecture the build targets, or `any`. |
+| `SONAME` | Library file name in the plugin directory. |
+| `DOWNLOAD_URL`, `SHA256` | Where the build is downloaded from and its expected checksum. |
+| `ARCHIVE_TYPE`, `ARCHIVE_MEMBER` | For `tar.gz` builds, the library's path inside the archive. |
+| `DEPENDENCIES` | Runtime dependencies to install separately. |
+| `COMPATIBLE` | `YES` when the build matches this server (see below). |
+| `SOURCE_REVISION` | Server source commit the build was compiled against, when the catalog provides it; otherwise `NULL`. |
+
+A build is **compatible** when its architecture is `any` or the server's
+architecture, and its `MARIADB_VERSION` is `any` or a prefix of the running
+server version (`11.4` matches `11.4.5`). Only compatible builds can be
+installed.
+
+### Functions
+
+All three functions require the `SUPER` privilege. They return a message on
+success; on failure they raise an error (`MARINA: ...`) and return `NULL`. The
+last result is also kept in the `marina_message` status variable.
+
+| Function | Effect |
+| --- | --- |
+| `marina_install(name [, catalog])` | Download, verify, write, and load the plugin. |
+| `marina_update(name [, catalog])` | Replace an installed plugin with the catalog's build. |
+| `marina_uninstall(name [, catalog])` | Unload the plugin and remove its library. |
+
+The `catalog` argument is needed only when more than one repository offers a
+compatible build with the same name.
+
+```sql
+SELECT marina_install('vmstat', 'internal');
+SELECT marina_update('vmstat', 'internal');
+SELECT marina_uninstall('vmstat', 'internal');
+```
+
+### System variables
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `marina_auto_refresh` | `ON` | Refresh the catalogs when the plugin is loaded. Changing it at runtime only affects the next load. |
+| `marina_refresh` | `OFF` | `SET GLOBAL marina_refresh=ON` refreshes the catalogs now. Requires `SUPER`. |
+| `marina_connect_timeout` | `10` | HTTPS connect timeout, in seconds (1-300). |
+| `marina_transfer_timeout` | `120` | HTTPS transfer timeout, in seconds (1-3600). |
+
+### Status variables
+
+| Variable | Description |
+| --- | --- |
+| `marina_message` | Result of the last refresh or plugin operation. |
+
+## How operations work
+
+**Refresh.** Each enabled repository is fetched and verified on its own: the
+catalog, its `.minisig` signature, and the repository's trusted key. A
+repository that fails (network, key, signature, or parse error) is skipped and
+reported in `marina_message`; the others remain usable. If every repository
+fails, the refresh fails and the previously loaded catalog is kept.
+
+**Install.** The build is downloaded, its SHA-256 compared with the signed
+catalog, the library extracted when the build is a `tar.gz` archive, and the
+result written atomically to the plugin directory before
+`INSTALL SONAME` loads it. Marina records the installed version, checksum, and
+catalog next to the library in `<soname>.marina.meta`. If a library with the
+same name already exists without matching Marina metadata, installation
+stops instead of overwriting it.
+
+**Update.** The new build is downloaded and verified while the current version
+keeps running. The old library is then unloaded, moved aside to
+`<soname>.marina.backup`, and replaced. If writing or loading the new version
+fails, the previous library is restored and loaded again. A plugin that was not
+loaded before the update stays unloaded.
+
+**Uninstall.** The plugin is unloaded if it is loaded, then its library and
+metadata file are removed.
+
+The plugin's install and usage messages from the catalog are appended to the
+result of `marina_install` and `marina_update`. Marina never manages
+`marina.so` or `marina_agent.so` themselves.
+
+## Security model
+
+- Catalogs are trusted only through the locally configured Minisign public key
+  of their repository; a catalog URL alone grants nothing.
+- Only HTTPS URLs are accepted for catalogs and downloads.
+- Downloads must match the SHA-256 in the signed catalog.
+- Archive members must be safe relative paths to a regular file; symlinks,
+  hard links, and path traversal are refused.
+- Size limits: catalog 4 MiB, signature 16 KiB, public key 4 KiB, plugin
+  256 MiB.
+- Installing, updating, uninstalling, and refreshing require `SUPER`.
+
+Anyone who can change the server's option files or the trusted key files can
+choose which catalogs are trusted, so keep them root-owned and not writable by
+the `mysql` user.
+
+## Building from source
+
+The plugin builds inside a MariaDB source tree. Clone this repository into the
+tree's `plugin/` directory and build the `marina` target:
+
+```sh
+git clone https://github.com/lefred/mariadb-plugin-marina.git /path/to/server/plugin/marina
+cmake -S /path/to/server -B build
+cmake --build build --target marina
+```
+
+It uses `MARIADB_ADD_PLUGIN` when the MariaDB plugin infrastructure (MariaDB
+Foundry) is available and falls back to `MYSQL_ADD_PLUGIN` otherwise.
+
+Build dependencies: libcurl and libarchive development headers, and the
+server's TLS library (OpenSSL, or MariaDB's bundled wolfSSL).
+
+| CMake option | Default | Description |
+| --- | --- | --- |
+| `MARINA_CRYPTO_BACKEND` | `AUTO` | `OPENSSL` or `WOLFSSL` for Minisign verification; `AUTO` follows the server build. |
+| `MARINA_DEBUG_INFO` | `OFF` | Keep debug information in the plugin even when the server is built with it. |
+
+Release packages are built by the workflows in `.github/workflows`, which use
+[lefred/mariadb-plugin-ci](https://github.com/lefred/mariadb-plugin-ci).
+
+## Testing
+
+The `mysql-test/marina` suite covers loading the plugin, its variables and
+status, and repository configuration errors:
+
+```sh
+cd build/mysql-test
+./mtr --suite=marina
+```
+
+## License
+
+Copyright (c) 2026 MariaDB Foundation and Frederic Descamps.
+
+Licensed under the GNU General Public License, version 2 only
+(`GPL-2.0-only`). See [LICENSE](LICENSE) for the full terms.

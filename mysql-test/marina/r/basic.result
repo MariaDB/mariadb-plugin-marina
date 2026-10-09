@@ -1,0 +1,63 @@
+SELECT PLUGIN_NAME, PLUGIN_STATUS, PLUGIN_TYPE
+FROM INFORMATION_SCHEMA.PLUGINS
+WHERE PLUGIN_NAME = 'MARINA_CATALOG';
+PLUGIN_NAME	PLUGIN_STATUS	PLUGIN_TYPE
+MARINA_CATALOG	ACTIVE	INFORMATION SCHEMA
+SHOW COLUMNS FROM INFORMATION_SCHEMA.MARINA_CATALOG;
+Field	Type	Null	Key	Default	Extra
+NAME	varchar(128)	NO		NULL	
+CATALOG	varchar(128)	NO		NULL	
+REPOSITORY	varchar(1024)	NO		NULL	
+PLUGIN_VERSION	varchar(64)	NO		NULL	
+INSTALLED	varchar(3)	NO		NULL	
+LOADED	varchar(3)	NO		NULL	
+INSTALLED_VERSION	varchar(255)	NO		NULL	
+PLUGIN_TYPES	varchar(1024)	NO		NULL	
+LICENSE	varchar(255)	NO		NULL	
+MATURITY	varchar(255)	NO		NULL	
+DESCRIPTION	varchar(2048)	NO		NULL	
+MARIADB_VERSION	varchar(64)	NO		NULL	
+ARCHITECTURE	varchar(64)	NO		NULL	
+SONAME	varchar(128)	NO		NULL	
+DOWNLOAD_URL	varchar(2048)	NO		NULL	
+SHA256	varchar(64)	NO		NULL	
+ARCHIVE_TYPE	varchar(16)	NO		NULL	
+ARCHIVE_MEMBER	varchar(1024)	NO		NULL	
+DEPENDENCIES	varchar(1024)	NO		NULL	
+COMPATIBLE	varchar(3)	NO		NULL	
+SOURCE_REVISION	varchar(64)	YES		NULL	
+SELECT COUNT(*) FROM INFORMATION_SCHEMA.MARINA_CATALOG;
+COUNT(*)
+0
+SHOW STATUS LIKE 'marina_message';
+Variable_name	Value
+Marina_message	Ready; automatic catalog refresh is disabled
+SHOW VARIABLES LIKE 'marina_%';
+Variable_name	Value
+marina_auto_refresh	OFF
+marina_connect_timeout	10
+marina_refresh	OFF
+marina_transfer_timeout	120
+SELECT PLUGIN_NAME, PLUGIN_TYPE
+FROM INFORMATION_SCHEMA.PLUGINS
+WHERE PLUGIN_NAME LIKE 'marina_%' AND PLUGIN_TYPE = 'FUNCTION'
+  ORDER BY PLUGIN_NAME;
+PLUGIN_NAME	PLUGIN_TYPE
+marina_install	FUNCTION
+marina_uninstall	FUNCTION
+marina_update	FUNCTION
+SELECT marina_install('vmstat');
+ERROR HY000: MARINA: No compatible catalog entry named 'vmstat'
+SHOW STATUS LIKE 'marina_message';
+Variable_name	Value
+Marina_message	Install failed: No compatible catalog entry named 'vmstat'
+SELECT marina_update('vmstat');
+ERROR HY000: MARINA: No compatible catalog entry named 'vmstat'
+SELECT marina_uninstall('vmstat');
+ERROR HY000: MARINA: No compatible catalog entry named 'vmstat'
+SELECT marina_install('vmstat', 'community');
+ERROR HY000: MARINA: No compatible catalog entry named 'vmstat'
+SELECT marina_install('vmstat', NULL);
+ERROR HY000: MARINA: Invalid or NULL repository name
+SELECT marina_install('vmstat', '');
+ERROR HY000: MARINA: Invalid or NULL repository name

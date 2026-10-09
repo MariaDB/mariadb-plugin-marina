@@ -1,0 +1,27 @@
+# Copyright (c) 2026 MariaDB Foundation
+# Copyright (c) 2026 Frederic Descamps
+# SPDX-License-Identifier: GPL-2.0-only
+
+--error ER_WRONG_VALUE_FOR_VAR
+SET GLOBAL marina_refresh=ON;
+SHOW STATUS LIKE 'marina_message';
+
+--copy_file $MYSQLTEST_VARDIR/my.cnf $MYSQLTEST_VARDIR/my.cnf.marina-save
+--mkdir $MYSQLTEST_VARDIR/marina-repos
+--write_file $MYSQLTEST_VARDIR/marina-repos/community.cnf
+[marina:community]
+catalog_url=https://example.invalid/catalog.json
+trusted_key_file=/nonexistent/marina-community.pub
+[marina:internal]
+catalog_url=https://example.invalid/internal.json
+trusted_key_file=/nonexistent/marina-internal.pub
+EOF
+--exec echo "!includedir $MYSQLTEST_VARDIR/marina-repos" >> $MYSQLTEST_VARDIR/my.cnf
+--error ER_WRONG_VALUE_FOR_VAR
+SET GLOBAL marina_refresh=ON;
+SHOW STATUS LIKE 'marina_message';
+SELECT COUNT(*) FROM information_schema.MARINA_CATALOG;
+--remove_file $MYSQLTEST_VARDIR/marina-repos/community.cnf
+--rmdir $MYSQLTEST_VARDIR/marina-repos
+--remove_file $MYSQLTEST_VARDIR/my.cnf
+--move_file $MYSQLTEST_VARDIR/my.cnf.marina-save $MYSQLTEST_VARDIR/my.cnf

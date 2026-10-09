@@ -1,0 +1,13 @@
+SET GLOBAL marina_refresh=ON;
+ERROR 42000: Variable 'marina_refresh' can't be set to the value of 'ON'
+SHOW STATUS LIKE 'marina_message';
+Variable_name	Value
+Marina_message	Refresh failed: No named repositories configured; add a [marina:name] section
+SET GLOBAL marina_refresh=ON;
+ERROR 42000: Variable 'marina_refresh' can't be set to the value of 'ON'
+SHOW STATUS LIKE 'marina_message';
+Variable_name	Value
+Marina_message	Refresh failed: Repository 'community': Cannot open trusted Minisign key: No such file or directory
+SELECT COUNT(*) FROM information_schema.MARINA_CATALOG;
+COUNT(*)
+0

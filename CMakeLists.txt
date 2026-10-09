@@ -1,0 +1,141 @@
+# Copyright (c) 2026 MariaDB Foundation
+# Copyright (c) 2026 Frederic Descamps
+# SPDX-License-Identifier: GPL-2.0-only
+
+CMAKE_MINIMUM_REQUIRED(VERSION 3.12)
+
+PROJECT(marina)
+
+SET(PLUGIN_AUTHOR "lefred")
+SET(PLUGIN_VERSION "0.1.1")
+SET(PLUGIN_HEX_VERSION "0x000101")
+SET(PLUGIN_DESCRIPTION "Standalone Marina signed-catalog service")
+SET(PLUGIN_LICENSE "PLUGIN_LICENSE_GPL")
+SET(PLUGIN_MATURITY "MariaDB_PLUGIN_MATURITY_BETA")
+
+OPTION(MARINA_DEBUG_INFO "Include debug information in the Marina plugin" OFF)
+
+INCLUDE(CheckIncludeFile)
+
+FIND_PACKAGE(CURL REQUIRED)
+FIND_PACKAGE(LibArchive REQUIRED)
+
+SET(MARINA_CRYPTO_BACKEND "AUTO" CACHE STRING
+  "Crypto backend: AUTO, OPENSSL, or WOLFSSL")
+SET_PROPERTY(CACHE MARINA_CRYPTO_BACKEND PROPERTY STRINGS AUTO OPENSSL WOLFSSL)
+
+IF(MARINA_CRYPTO_BACKEND STREQUAL "AUTO")
+  SET(MARINA_USE_WOLFSSL OFF)
+  IF(EXISTS "${CMAKE_BINARY_DIR}/include/my_config.h")
+    FILE(READ "${CMAKE_BINARY_DIR}/include/my_config.h" MARINA_MY_CONFIG)
+    IF(MARINA_MY_CONFIG MATCHES "#define[ \t]+HAVE_WOLFSSL([ \t]|$)")
+      SET(MARINA_USE_WOLFSSL ON)
+    ENDIF()
+  ENDIF()
+  IF(DEFINED SSL_DEFINES AND SSL_DEFINES MATCHES "HAVE_WOLFSSL")
+    SET(MARINA_USE_WOLFSSL ON)
+  ENDIF()
+ELSEIF(MARINA_CRYPTO_BACKEND STREQUAL "WOLFSSL")
+  SET(MARINA_USE_WOLFSSL ON)
+ELSEIF(MARINA_CRYPTO_BACKEND STREQUAL "OPENSSL")
+  SET(MARINA_USE_WOLFSSL OFF)
+ELSE()
+  MESSAGE(FATAL_ERROR "MARINA_CRYPTO_BACKEND must be AUTO, OPENSSL, or WOLFSSL")
+ENDIF()
+
+IF(MARINA_USE_WOLFSSL)
+  # Use the server's wolfSSL settings to expose the configured algorithms.
+  ADD_DEFINITIONS(${SSL_DEFINES})
+  IF(EXISTS "${CMAKE_BINARY_DIR}/extra/wolfssl/user_settings.h")
+    INCLUDE_DIRECTORIES("${CMAKE_BINARY_DIR}/extra/wolfssl")
+  ENDIF()
+  SET(MARINA_CRYPTO_SOURCES marina_crypto_wolfssl.cc)
+  IF(EXISTS "${CMAKE_SOURCE_DIR}/extra/wolfssl/wolfssl/wolfcrypt/src/blake2b.c")
+    # MariaDB's bundled wolfSSL configuration does not build BLAKE2b into
+    # libwolfssl, although the catalog signature format requires it.
+    ADD_DEFINITIONS(-DHAVE_BLAKE2 -DHAVE_BLAKE2B)
+    LIST(APPEND MARINA_CRYPTO_SOURCES
+      "${CMAKE_SOURCE_DIR}/extra/wolfssl/wolfssl/wolfcrypt/src/blake2b.c")
+  ENDIF()
+  SET(MARINA_WOLFSSL_HAS_ED25519 OFF)
+  IF(EXISTS "${CMAKE_BINARY_DIR}/extra/wolfssl/user_settings.h")
+    FILE(READ "${CMAKE_BINARY_DIR}/extra/wolfssl/user_settings.h"
+      MARINA_WOLFSSL_SETTINGS)
+    IF(MARINA_WOLFSSL_SETTINGS MATCHES "#define[ \t]+HAVE_ED25519([ \t\r\n]|$)")
+      SET(MARINA_WOLFSSL_HAS_ED25519 ON)
+    ENDIF()
+  ENDIF()
+  SET(MARINA_WOLFCRYPT_SRCDIR
+    "${CMAKE_SOURCE_DIR}/extra/wolfssl/wolfssl/wolfcrypt/src")
+  IF(NOT MARINA_WOLFSSL_HAS_ED25519 AND
+     EXISTS "${MARINA_WOLFCRYPT_SRCDIR}/ed25519.c")
+    # Older server builds omit Ed25519; compile its portable C implementation.
+    # Disable the assembly path because these builds do not assemble its helpers.
+    ADD_DEFINITIONS(-DHAVE_ED25519 -DNO_CURVED25519_X64)
+    LIST(APPEND MARINA_CRYPTO_SOURCES
+      "${MARINA_WOLFCRYPT_SRCDIR}/ed25519.c"
+      "${MARINA_WOLFCRYPT_SRCDIR}/fe_operations.c"
+      "${MARINA_WOLFCRYPT_SRCDIR}/ge_operations.c")
+  ENDIF()
+  IF(TARGET wolfssl)
+    SET(MARINA_CRYPTO_LIBRARY wolfssl)
+  ELSEIF(SSL_LIBRARIES)
+    SET(MARINA_CRYPTO_LIBRARY ${SSL_LIBRARIES})
+  ELSE()
+    MESSAGE(FATAL_ERROR "WolfSSL selected but no MariaDB wolfSSL library is available")
+  ENDIF()
+ELSE()
+  FIND_PACKAGE(OpenSSL REQUIRED COMPONENTS Crypto)
+  SET(MARINA_CRYPTO_SOURCES marina_crypto_openssl.cc)
+  SET(MARINA_CRYPTO_LIBRARY OpenSSL::Crypto)
+ENDIF()
+
+SET(MARINA_PLUGIN_SOURCES marina.cc ${MARINA_CRYPTO_SOURCES})
+SET(MARINA_PLUGIN_LIBRARIES
+  CURL::libcurl LibArchive::LibArchive ${MARINA_CRYPTO_LIBRARY})
+
+# Prefer Foundry; QUIET lets older servers use MYSQL_ADD_PLUGIN.
+FIND_PACKAGE(mariadb-plugin QUIET)
+
+IF(COMMAND MARIADB_ADD_PLUGIN)
+  MESSAGE(STATUS "Building marina using MARIADB_ADD_PLUGIN")
+
+  MARIADB_ADD_PLUGIN(marina ${MARINA_PLUGIN_SOURCES}
+    MODULE_ONLY
+    RECOMPILE_FOR_EMBEDDED
+    AUTHOR "${PLUGIN_AUTHOR}"
+    VERSION "${PLUGIN_VERSION}"
+    DESCRIPTION "${PLUGIN_DESCRIPTION}"
+    LINK_LIBRARIES ${MARINA_PLUGIN_LIBRARIES})
+ELSEIF(COMMAND MYSQL_ADD_PLUGIN)
+  MESSAGE(STATUS "Building marina using legacy MYSQL_ADD_PLUGIN")
+
+  MYSQL_ADD_PLUGIN(marina ${MARINA_PLUGIN_SOURCES}
+    MODULE_ONLY
+    RECOMPILE_FOR_EMBEDDED
+    LINK_LIBRARIES ${MARINA_PLUGIN_LIBRARIES})
+
+  # Legacy builds need the metadata definitions that Foundry supplies.
+  IF(TARGET marina)
+    TARGET_COMPILE_DEFINITIONS(marina PRIVATE
+      PLUGIN_AUTHOR="${PLUGIN_AUTHOR}"
+      PLUGIN_DESCRIPTION="${PLUGIN_DESCRIPTION}"
+      PLUGIN_VERSION="${PLUGIN_VERSION}"
+      PLUGIN_HEX_VERSION=${PLUGIN_HEX_VERSION}
+      PLUGIN_MATURITY=${PLUGIN_MATURITY}
+      PLUGIN_LICENSE=${PLUGIN_LICENSE})
+  ENDIF()
+ELSE()
+  MESSAGE(FATAL_ERROR
+    "Cannot build marina: neither MARIADB_ADD_PLUGIN nor "
+    "MYSQL_ADD_PLUGIN is available.")
+ENDIF()
+
+# Server builds may use RelWithDebInfo. Override inherited debug flags for this
+# plugin unless explicitly requested with -DMARINA_DEBUG_INFO=ON.
+IF(TARGET marina AND NOT MARINA_DEBUG_INFO AND
+   CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$")
+  TARGET_COMPILE_OPTIONS(marina PRIVATE -g0)
+ENDIF()
+
+INCLUDE(CPack)
