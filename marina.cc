@@ -1453,6 +1453,10 @@ static Plugin_function uninstall_function_descriptor(
 static Plugin_function update_function_descriptor(
     &Create_func_marina_action<ACTION_UPDATE>::singleton);
 
+#ifndef PLUGIN_MATURITY
+#define PLUGIN_MATURITY MariaDB_PLUGIN_MATURITY_BETA
+#endif
+
 #define MARINA_ENTRY_VARS(TYPE, DESC, NAME, TEXT, INIT, DEINIT, STATUS, VARS) \
   {                                                                           \
       TYPE,           DESC,   NAME,                                           \
