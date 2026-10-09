@@ -25,7 +25,7 @@ Marina has two MariaDB modules:
 The two modules are mutually exclusive on a server: both register
 `INFORMATION_SCHEMA.MARINA_CATALOG`.
 
-Catalogs are typically published by [Marina Server](https://github.com/lefred/marina_server),
+Catalogs are typically published by Marina Server,
 but any HTTPS location serving a signed `catalog.json` works.
 
 > **Status:** beta (`0.1.1`). Only MariaDB builds from a catalog are
@@ -34,7 +34,7 @@ but any HTTPS location serving a signed `catalog.json` works.
 ## Quick start
 
 1. **Install the plugin library.** Download the build for your MariaDB version
-   from the [releases](https://github.com/lefred/mariadb-plugin-marina/releases)
+   from the releases
    and copy `marina.so` into the server's plugin directory:
 
    ```sql
@@ -230,13 +230,13 @@ Anyone who can change the server's option files or the trusted key files can
 choose which catalogs are trusted, so keep them root-owned and not writable by
 the `mysql` user.
 
-## Building from source
+## Building from source or using the Foundry
 
 The plugin builds inside a MariaDB source tree. Clone this repository into the
 tree's `plugin/` directory and build the `marina` target:
 
 ```sh
-git clone https://github.com/lefred/mariadb-plugin-marina.git /path/to/server/plugin/marina
+git clone https://github.com/MariaDB/mariadb-plugin-marina.git /path/to/server/plugin/marina
 cmake -S /path/to/server -B build
 cmake --build build --target marina
 ```
@@ -252,8 +252,6 @@ server's TLS library (OpenSSL, or MariaDB's bundled wolfSSL).
 | `MARINA_CRYPTO_BACKEND` | `AUTO` | `OPENSSL` or `WOLFSSL` for Minisign verification; `AUTO` follows the server build. |
 | `MARINA_DEBUG_INFO` | `OFF` | Keep debug information in the plugin even when the server is built with it. |
 
-Release packages are built by the workflows in `.github/workflows`, which use
-[lefred/mariadb-plugin-ci](https://github.com/lefred/mariadb-plugin-ci).
 
 ## Testing
 
