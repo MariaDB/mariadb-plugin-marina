@@ -143,6 +143,8 @@ One row per build in the loaded catalogs.
 | `DEPENDENCIES` | Runtime dependencies to install separately. |
 | `COMPATIBLE` | `YES` when the build matches this server (see below). |
 | `SOURCE_REVISION` | Server source commit the build was compiled against, when the catalog provides it; otherwise `NULL`. |
+| `CERTIFICATION` | `certified` when Marina staff reviewed and certified the build; otherwise `unverified`, including for catalogs that predate the field. |
+| `FOUNDRY_BUILD` | `YES` when MariaDB Foundry compiled the build from source. |
 
 A build is **compatible** when its architecture is `any` or the server's
 architecture, and its `MARIADB_VERSION` is `any` or a prefix of the running

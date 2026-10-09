@@ -60,6 +60,7 @@ struct Repo_entry
   std::string plugin_types, license, maturity, description, dependencies,
       message;
   std::string source_revision;
+  std::string certification, foundry_build;
 };
 
 static std::mutex repo_lock;
@@ -356,6 +357,10 @@ static bool parse_catalog(const std::string &json,
         !json_string_field(obj, len, "dependencies", &e.dependencies, false,
                            error) ||
         !json_string_field(obj, len, "message", &e.message, false, error) ||
+        !json_string_field(obj, len, "certification", &e.certification, false,
+                           error) ||
+        !json_string_field(obj, len, "foundry_build", &e.foundry_build, false,
+                           error) ||
         !json_string_field(obj, len, "version_source_revision",
                            &e.source_revision, false, error))
       return false;
@@ -1179,6 +1184,9 @@ static ST_FIELD_INFO fields[]= {
     Column("DEPENDENCIES", Varchar(1024), NOT_NULL),
     Column("COMPATIBLE", Varchar(3), NOT_NULL),
     Column("SOURCE_REVISION", Varchar(64), NULLABLE),
+    /* Set by Marina staff during review; signed with the rest of the entry. */
+    Column("CERTIFICATION", Varchar(16), NOT_NULL),
+    Column("FOUNDRY_BUILD", Varchar(3), NOT_NULL),
     CEnd()};
 }
 
@@ -1244,6 +1252,15 @@ static int fill_table(THD *thd, TABLE_LIST *tables, COND *)
       revision->store(e.source_revision.data(), e.source_revision.size(),
                       system_charset_info);
     }
+    constexpr uint FIRST_STAFF_FIELD= array_elements(values) + 1;
+    /* Only an exact "certified" counts: anything else, including a missing
+       field from an older catalog, is reported as unverified. */
+    const std::string staff[]= {
+        e.certification == "certified" ? "certified" : "unverified",
+        e.foundry_build == "yes" ? "YES" : "NO"};
+    for (uint i= 0; i < array_elements(staff); ++i)
+      table->field[FIRST_STAFF_FIELD + i]->store(
+          staff[i].data(), staff[i].size(), system_charset_info);
     if (schema_table_store_record(thd, table))
       return 1;
   }
