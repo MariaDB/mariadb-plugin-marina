@@ -20,7 +20,7 @@ Marina has two MariaDB modules:
 | Module | Use it when | Catalogs come from |
 | --- | --- | --- |
 | `marina` (this plugin) | the server manages its own plugins | `[marina:name]` sections in the server's option files |
-| [`marina_agent`](https://github.com/lefred/mariadb-plugin-marina-agent) | servers are managed centrally from Marina Server | assignments made in Marina Server |
+| `marina_agent` | servers are managed centrally from Marina Server | assignments made in Marina Server |
 
 The two modules are mutually exclusive on a server: both register
 `INFORMATION_SCHEMA.MARINA_CATALOG`.
