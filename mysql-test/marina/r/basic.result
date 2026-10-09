@@ -37,9 +37,24 @@ Marina_message	Ready; automatic catalog refresh is disabled
 SHOW VARIABLES LIKE 'marina_%';
 Variable_name	Value
 marina_auto_refresh	OFF
+marina_catalog_conflict	NEWEST
 marina_connect_timeout	10
 marina_refresh	OFF
 marina_transfer_timeout	120
+SET GLOBAL marina_catalog_conflict='first';
+SELECT @@GLOBAL.marina_catalog_conflict;
+@@GLOBAL.marina_catalog_conflict
+FIRST
+SET GLOBAL marina_catalog_conflict=0;
+SELECT @@GLOBAL.marina_catalog_conflict;
+@@GLOBAL.marina_catalog_conflict
+ERROR
+SET GLOBAL marina_catalog_conflict='LATEST';
+ERROR 42000: Variable 'marina_catalog_conflict' can't be set to the value of 'LATEST'
+SET GLOBAL marina_catalog_conflict=DEFAULT;
+SELECT @@GLOBAL.marina_catalog_conflict;
+@@GLOBAL.marina_catalog_conflict
+NEWEST
 SELECT PLUGIN_NAME, PLUGIN_TYPE
 FROM INFORMATION_SCHEMA.PLUGINS
 WHERE PLUGIN_NAME LIKE 'marina_%' AND PLUGIN_TYPE = 'FUNCTION'
@@ -56,7 +71,7 @@ Marina_message	Install failed: No compatible catalog entry named 'vmstat'
 SELECT marina_update('vmstat');
 ERROR HY000: MARINA: No compatible catalog entry named 'vmstat'
 SELECT marina_uninstall('vmstat');
-ERROR HY000: MARINA: No compatible catalog entry named 'vmstat'
+ERROR HY000: MARINA: No catalog entry named 'vmstat'
 SELECT marina_install('vmstat', 'community');
 ERROR HY000: MARINA: No compatible catalog entry named 'vmstat'
 SELECT marina_install('vmstat', NULL);

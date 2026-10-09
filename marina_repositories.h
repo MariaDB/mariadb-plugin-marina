@@ -15,22 +15,34 @@
 #include <dirent.h>
 #include <fstream>
 #include <map>
+#include <cctype>
 #include <cstdlib>
 
 struct Marina_repository
 {
   std::string name, url, key;
   bool enabled;
+  // Position of the section's first appearance across the option files.
+  size_t order;
 
-  Marina_repository() : enabled(true) {}
+  Marina_repository() : enabled(true), order(0) {}
   Marina_repository(const std::string &repository_name,
                     const std::string &repository_url,
                     const std::string &repository_key,
                     bool repository_enabled= true)
       : name(repository_name), url(repository_url), key(repository_key),
-        enabled(repository_enabled)
+        enabled(repository_enabled), order(0)
   {
   }
+};
+
+// How to pick a build when a plugin name exists in several catalogs and no
+// catalog was named. Values match the marina_catalog_conflict TYPELIB.
+enum Repo_conflict_policy
+{
+  REPO_CONFLICT_ERROR,
+  REPO_CONFLICT_NEWEST,
+  REPO_CONFLICT_FIRST
 };
 
 static std::string repo_trim(const std::string &s)
@@ -136,7 +148,12 @@ static bool repo_read_cnf(const std::string &path,
           *error= "Invalid Marina repository section in " + path;
           return false;
         }
-        (*repos)[group].name= group;
+        if (!repos->count(group))
+        {
+          size_t order= repos->size();
+          (*repos)[group].order= order;
+          (*repos)[group].name= group;
+        }
       }
       continue;
     }
@@ -240,31 +257,82 @@ static bool repo_load_entries(const std::vector<Marina_repository> &repos,
   return true;
 }
 
-// Return a matching compatible entry, refusing cross-publisher ambiguity.
-// Multiple build entries within one repository retain catalog order.
+// Compare versions with digit runs taken numerically, so 1.10 > 1.9.
+static int repo_compare_versions(const std::string &a, const std::string &b)
+{
+  size_t i= 0, j= 0;
+  while (i < a.size() && j < b.size())
+  {
+    if (isdigit((unsigned char) a[i]) && isdigit((unsigned char) b[j]))
+    {
+      while (i < a.size() && a[i] == '0')
+        ++i;
+      while (j < b.size() && b[j] == '0')
+        ++j;
+      size_t start_a= i, start_b= j;
+      while (i < a.size() && isdigit((unsigned char) a[i]))
+        ++i;
+      while (j < b.size() && isdigit((unsigned char) b[j]))
+        ++j;
+      if (i - start_a != j - start_b)
+        return i - start_a < j - start_b ? -1 : 1;
+      int c= a.compare(start_a, i - start_a, b, start_b, j - start_b);
+      if (c)
+        return c < 0 ? -1 : 1;
+      continue;
+    }
+    if (a[i] != b[j])
+      return (unsigned char) a[i] < (unsigned char) b[j] ? -1 : 1;
+    ++i;
+    ++j;
+  }
+  if (i < a.size())
+    return 1;
+  return j < b.size() ? -1 : 0;
+}
+
+// Return a matching compatible entry. Each catalog contributes its first
+// matching build (catalog order); the policy resolves cross-publisher
+// ambiguity. Entries are expected in repository configuration order.
 template <class Entry, class Compatible>
 static const Entry *
 repo_select_entry(const std::vector<Entry> &entries, const std::string &name,
                   const std::string &catalog, Compatible compatible,
-                  std::string *error)
+                  std::string *error,
+                  Repo_conflict_policy policy= REPO_CONFLICT_ERROR)
 {
-  const Entry *selected= nullptr;
+  std::vector<const Entry *> candidates;
   for (const Entry &entry : entries)
   {
     if (entry.name != name || (!catalog.empty() && entry.catalog != catalog) ||
         !compatible(entry))
       continue;
-    if (selected && selected->catalog != entry.catalog)
-    {
-      *error= "Plugin '" + name +
-              "' exists in multiple catalogs; specify a repository name";
-      return nullptr;
-    }
-    if (!selected)
-      selected= &entry;
+    bool seen= false;
+    for (const Entry *candidate : candidates)
+      seen= seen || candidate->catalog == entry.catalog;
+    if (!seen)
+      candidates.push_back(&entry);
   }
-  if (!selected)
+  if (candidates.empty())
+  {
     *error= "No compatible catalog entry named '" + name + "'";
+    return nullptr;
+  }
+  if (candidates.size() > 1 && policy == REPO_CONFLICT_ERROR)
+  {
+    std::string names;
+    for (const Entry *candidate : candidates)
+      names+= (names.empty() ? "" : ", ") + candidate->catalog;
+    *error= "Plugin '" + name + "' exists in multiple catalogs (" + names +
+            "); specify a repository name";
+    return nullptr;
+  }
+  const Entry *selected= candidates[0];
+  // On equal versions the earlier configured catalog wins.
+  if (policy == REPO_CONFLICT_NEWEST)
+    for (const Entry *candidate : candidates)
+      if (repo_compare_versions(candidate->version, selected->version) > 0)
+        selected= candidate;
   return selected;
 }
 #endif

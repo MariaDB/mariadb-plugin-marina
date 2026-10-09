@@ -71,6 +71,7 @@ static my_bool auto_refresh= 1;
 static char status_message[2048]= "Catalog has not been refreshed";
 static ulong repo_connect_timeout= 10;
 static ulong repo_transfer_timeout= 120;
+static ulong catalog_conflict= REPO_CONFLICT_NEWEST;
 
 static void set_message(const std::string &s)
 {
@@ -546,6 +547,11 @@ static bool configured_repositories(std::vector<Marina_repository> *out,
     }
     out->push_back(repo);
   }
+  // Keep configuration order so marina_catalog_conflict=FIRST is meaningful.
+  std::stable_sort(out->begin(), out->end(),
+                   [](const Marina_repository &a, const Marina_repository &b) {
+                     return a.order < b.order;
+                   });
   return true;
 }
 
@@ -690,7 +696,8 @@ static bool catalog_entry(const std::string &name, Repo_entry *selected,
 {
   std::lock_guard<std::mutex> guard(repo_lock);
   const Repo_entry *entry=
-      repo_select_entry(entries, name, catalog, compatible, error);
+      repo_select_entry(entries, name, catalog, compatible, error,
+                        static_cast<Repo_conflict_policy>(catalog_conflict));
   if (!entry)
     return false;
   *selected= *entry;
@@ -709,7 +716,8 @@ static std::string metadata_path(const std::string &soname)
 
 static bool read_installed_version(const std::string &soname,
                                    std::string *version,
-                                   std::string *sha256= NULL)
+                                   std::string *sha256= NULL,
+                                   std::string *catalog= NULL)
 {
   int fd=
       open(metadata_path(soname).c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
@@ -725,17 +733,25 @@ static bool read_installed_version(const std::string &soname,
   if (!version_length || version_length > 255)
     return false;
   version->assign(data, version_length);
+  const char *sha_end=
+      newline ? static_cast<const char *>(
+                    memchr(newline + 1, '\n', data + length - newline - 1))
+              : NULL;
   if (sha256)
   {
     sha256->clear();
-    if (newline)
-    {
-      const char *start= newline + 1;
-      const char *end= static_cast<const char *>(
-          memchr(start, '\n', data + length - start));
-      if (end && end - start == 64)
-        sha256->assign(start, 64);
-    }
+    if (sha_end && sha_end - newline - 1 == 64)
+      sha256->assign(newline + 1, 64);
+  }
+  if (catalog)
+  {
+    catalog->clear();
+    const char *catalog_end=
+        sha_end ? static_cast<const char *>(
+                      memchr(sha_end + 1, '\n', data + length - sha_end - 1))
+                : NULL;
+    if (catalog_end)
+      catalog->assign(sha_end + 1, catalog_end - sha_end - 1);
   }
   return true;
 }
@@ -897,13 +913,62 @@ static bool install(const std::string &name, std::string *error,
   return true;
 }
 
+// Uninstall acts on what is on disk: any catalog naming the plugin supplies
+// its soname, and marina_catalog_conflict does not apply. A catalog argument
+// only restricts removal to a plugin Marina installed from that catalog.
 static bool uninstall(const std::string &name, std::string *error,
                       std::string *notice, const std::string &catalog= "")
 {
   std::lock_guard<std::mutex> operation_guard(operation_lock);
-  Repo_entry selected;
-  if (!catalog_entry(name, &selected, error, catalog))
+  std::vector<std::string> sonames;
+  {
+    std::lock_guard<std::mutex> guard(repo_lock);
+    for (const Repo_entry &e : entries)
+      if (e.name == name &&
+          std::find(sonames.begin(), sonames.end(), e.soname) == sonames.end())
+        sonames.push_back(e.soname);
+  }
+  if (sonames.empty())
+  {
+    *error= "No catalog entry named '" + name + "'";
     return false;
+  }
+  Repo_entry selected;
+  selected.name= name;
+  for (const std::string &soname : sonames)
+  {
+    if (soname == "marina.so" || soname == "marina_agent.so")
+    {
+      *error= "Marina cannot manage itself or the other Marina module";
+      return false;
+    }
+    struct stat st;
+    std::string path= std::string(opt_plugin_dir) + FN_LIBCHAR + soname;
+    if (lstat(path.c_str(), &st))
+      continue;
+    if (!catalog.empty())
+    {
+      std::string version, installed_catalog;
+      if (!read_installed_version(soname, &version, NULL,
+                                  &installed_catalog) ||
+          installed_catalog != catalog)
+        continue;
+    }
+    if (!selected.soname.empty())
+    {
+      *error= "Plugin '" + name + "' matches several installed libraries (" +
+              selected.soname + ", " + soname + "); remove one manually";
+      return false;
+    }
+    selected.soname= soname;
+  }
+  if (selected.soname.empty())
+  {
+    *error= "Plugin '" + name + "' is not installed" +
+            (catalog.empty() ? std::string()
+                             : " from catalog '" + catalog + "'");
+    return false;
+  }
   std::string ignored_version;
   if (loaded_version(selected.soname, &ignored_version) &&
       !sql_soname("UNINSTALL", selected.soname, error))
@@ -1078,12 +1143,24 @@ static MYSQL_SYSVAR_ULONG(transfer_timeout, repo_transfer_timeout,
                           PLUGIN_VAR_RQCMDARG,
                           "HTTPS transfer timeout in seconds", NULL, NULL, 120,
                           1, 3600, 1);
+static const char *catalog_conflict_names[]= {"ERROR", "NEWEST", "FIRST",
+                                              NullS};
+static TYPELIB catalog_conflict_typelib= {
+    array_elements(catalog_conflict_names) - 1, "", catalog_conflict_names,
+    NULL};
+static MYSQL_SYSVAR_ENUM(
+    catalog_conflict, catalog_conflict, PLUGIN_VAR_RQCMDARG,
+    "Plugin found in several catalogs without a catalog argument: ERROR "
+    "requires one, NEWEST picks the highest version, FIRST picks the first "
+    "configured catalog",
+    NULL, NULL, REPO_CONFLICT_NEWEST, &catalog_conflict_typelib);
 static MYSQL_SYSVAR_BOOL(refresh, refresh_command, PLUGIN_VAR_OPCMDARG,
                          "Set to ON to refresh the catalog", check_refresh,
                          NULL, 0);
 static st_mysql_sys_var *repo_vars[]= {
     MYSQL_SYSVAR(auto_refresh), MYSQL_SYSVAR(connect_timeout),
-    MYSQL_SYSVAR(transfer_timeout), MYSQL_SYSVAR(refresh), NULL};
+    MYSQL_SYSVAR(transfer_timeout), MYSQL_SYSVAR(refresh),
+    MYSQL_SYSVAR(catalog_conflict), NULL};
 
 static st_mysql_show_var repo_status[]= {
     {"marina_message", status_message, SHOW_CHAR}, {NULL, NULL, SHOW_UNDEF}};
