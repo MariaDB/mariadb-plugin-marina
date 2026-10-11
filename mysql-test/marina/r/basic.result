@@ -78,3 +78,10 @@ SELECT marina_install('vmstat', NULL);
 ERROR HY000: MARINA: Invalid or NULL repository name
 SELECT marina_install('vmstat', '');
 ERROR HY000: MARINA: Invalid or NULL repository name
+# A version is given as name@version; uninstall takes none
+SELECT marina_install('vmstat@');
+ERROR HY000: MARINA: Invalid plugin name or version
+SELECT marina_install('vmstat@1.0', 'community');
+ERROR HY000: MARINA: No compatible build of 'vmstat' version '1.0'
+SELECT marina_uninstall('vmstat@1.0');
+ERROR HY000: MARINA: marina_uninstall does not take a version

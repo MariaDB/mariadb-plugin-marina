@@ -40,3 +40,11 @@ SELECT marina_install('vmstat', NULL);
 
 --error ER_UNKNOWN_ERROR
 SELECT marina_install('vmstat', '');
+
+--echo # A version is given as name@version; uninstall takes none
+--error ER_UNKNOWN_ERROR
+SELECT marina_install('vmstat@');
+--error ER_UNKNOWN_ERROR
+SELECT marina_install('vmstat@1.0', 'community');
+--error ER_UNKNOWN_ERROR
+SELECT marina_uninstall('vmstat@1.0');

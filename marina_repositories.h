@@ -291,31 +291,66 @@ static int repo_compare_versions(const std::string &a, const std::string &b)
   return j < b.size() ? -1 : 0;
 }
 
-// Return a matching compatible entry. Each catalog contributes its first
-// matching build (catalog order); the policy resolves cross-publisher
-// ambiguity. Entries are expected in repository configuration order.
+// Split a "name[@version]" argument; the version is empty when none is given.
+// '@' is not a valid name character, so the split is unambiguous.
+static bool repo_split_spec(const std::string &spec, std::string *name,
+                            std::string *version)
+{
+  size_t at= spec.find('@');
+  name->assign(spec, 0, at);
+  version->clear();
+  if (at == std::string::npos)
+    return repo_name_valid(*name);
+  version->assign(spec, at + 1, std::string::npos);
+  return repo_name_valid(*name) && repo_name_valid(*version);
+}
+
+// Return a matching compatible entry. Each catalog contributes its highest
+// matching build (the first one on a tie), or the build of the requested
+// version; the policy resolves cross-publisher ambiguity. Entries are expected
+// in repository configuration order.
 template <class Entry, class Compatible>
 static const Entry *
 repo_select_entry(const std::vector<Entry> &entries, const std::string &name,
                   const std::string &catalog, Compatible compatible,
                   std::string *error,
-                  Repo_conflict_policy policy= REPO_CONFLICT_ERROR)
+                  Repo_conflict_policy policy= REPO_CONFLICT_ERROR,
+                  const std::string &version= "")
 {
   std::vector<const Entry *> candidates;
+  std::string available;
   for (const Entry &entry : entries)
   {
     if (entry.name != name || (!catalog.empty() && entry.catalog != catalog) ||
         !compatible(entry))
       continue;
+    if (!version.empty() && repo_compare_versions(entry.version, version))
+    {
+      available+= (available.empty() ? "" : ", ") + entry.version + " (" +
+                  entry.catalog + ")";
+      continue;
+    }
     bool seen= false;
-    for (const Entry *candidate : candidates)
-      seen= seen || candidate->catalog == entry.catalog;
+    for (const Entry *&candidate : candidates)
+      if (candidate->catalog == entry.catalog)
+      {
+        seen= true;
+        if (repo_compare_versions(entry.version, candidate->version) > 0)
+          candidate= &entry;
+      }
     if (!seen)
       candidates.push_back(&entry);
   }
+  std::string label=
+      "'" + name + "'" + (version.empty() ? "" : " version '" + version + "'");
   if (candidates.empty())
   {
-    *error= "No compatible catalog entry named '" + name + "'";
+    if (version.empty())
+      *error= "No compatible catalog entry named '" + name + "'";
+    else
+      *error= "No compatible build of " + label +
+              (available.empty() ? std::string()
+                                 : "; available: " + available);
     return nullptr;
   }
   if (candidates.size() > 1 && policy == REPO_CONFLICT_ERROR)
@@ -323,7 +358,7 @@ repo_select_entry(const std::vector<Entry> &entries, const std::string &name,
     std::string names;
     for (const Entry *candidate : candidates)
       names+= (names.empty() ? "" : ", ") + candidate->catalog;
-    *error= "Plugin '" + name + "' exists in multiple catalogs (" + names +
+    *error= "Plugin " + label + " exists in multiple catalogs (" + names +
             "); specify a repository name";
     return nullptr;
   }

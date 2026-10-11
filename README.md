@@ -160,14 +160,26 @@ last result is also kept in the `marina_message` status variable.
 
 | Function | Effect |
 | --- | --- |
-| `marina_install(name [, catalog])` | Download, verify, write, and load the plugin. |
-| `marina_update(name [, catalog])` | Replace an installed plugin with the catalog's build. |
+| `marina_install(name[@version] [, catalog])` | Download, verify, write, and load the plugin. |
+| `marina_update(name[@version] [, catalog])` | Replace an installed plugin with the catalog's build. With a version, this can also downgrade. |
 | `marina_uninstall(name [, catalog])` | Unload the plugin and remove its library. The catalog is not needed: the library is found from any catalog that lists `name`. When given, only a plugin installed from that catalog is removed. |
 
 The `catalog` argument is needed only when more than one repository offers a
 compatible build with the same name.
 
+Without a version, each catalog offers its highest compatible
+`PLUGIN_VERSION`. Append `@version` to the name to choose a specific build
+instead, with or without a catalog. The version must match `PLUGIN_VERSION`
+exactly (`1.2` does not match `1.2.0`). When several catalogs publish that
+version, `marina_catalog_conflict` decides as usual; `NEWEST` then picks the
+first configured catalog. `marina_install` does not replace an installed
+version; use `marina_update` to move to another version, including an older
+one. A later `marina_update` without a version moves to the newest build again.
+`marina_uninstall` does not take a version.
+
 ```sql
+SELECT marina_install('vmstat@1.2.0');
+SELECT marina_update('vmstat@1.1.0', 'internal');
 SELECT marina_install('vmstat', 'internal');
 SELECT marina_update('vmstat', 'internal');
 SELECT marina_uninstall('vmstat', 'internal');
@@ -181,7 +193,7 @@ SELECT marina_uninstall('vmstat', 'internal');
 | `marina_refresh` | `OFF` | `SET GLOBAL marina_refresh=ON` refreshes the catalogs now. Requires `SUPER`. |
 | `marina_connect_timeout` | `10` | HTTPS connect timeout, in seconds (1-300). |
 | `marina_transfer_timeout` | `120` | HTTPS transfer timeout, in seconds (1-3600). |
-| `marina_catalog_conflict` | `NEWEST` | What `marina_install` and `marina_update` do when called without a catalog and the plugin has a compatible build in more than one catalog. `ERROR` fails and lists the catalogs, `NEWEST` picks the highest `PLUGIN_VERSION` (the first configured catalog wins a tie), and `FIRST` picks the catalog whose `[marina:NAME]` section appears first in the option files. |
+| `marina_catalog_conflict` | `NEWEST` | What `marina_install` and `marina_update` do when called without a catalog and the plugin (or the requested `name@version`) has a compatible build in more than one catalog. `ERROR` fails and lists the catalogs, `NEWEST` picks the highest `PLUGIN_VERSION` (the first configured catalog wins a tie), and `FIRST` picks the catalog whose `[marina:NAME]` section appears first in the option files. |
 
 With `NEWEST`, any trusted catalog can take over a plugin name by publishing a
 higher version. Use `ERROR` or `FIRST` when catalogs from different publishers

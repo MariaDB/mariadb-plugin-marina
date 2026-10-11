@@ -692,12 +692,14 @@ static bool sql_soname(const char *command, const std::string &soname,
 }
 
 static bool catalog_entry(const std::string &name, Repo_entry *selected,
-                          std::string *error, const std::string &catalog= "")
+                          std::string *error, const std::string &catalog,
+                          const std::string &version)
 {
   std::lock_guard<std::mutex> guard(repo_lock);
   const Repo_entry *entry=
       repo_select_entry(entries, name, catalog, compatible, error,
-                        static_cast<Repo_conflict_policy>(catalog_conflict));
+                        static_cast<Repo_conflict_policy>(catalog_conflict),
+                        version);
   if (!entry)
     return false;
   *selected= *entry;
@@ -835,11 +837,12 @@ static bool loaded_version(const std::string &soname, std::string *version)
 }
 
 static bool install(const std::string &name, std::string *error,
-                    std::string *notice, const std::string &catalog= "")
+                    std::string *notice, const std::string &catalog,
+                    const std::string &version)
 {
   std::lock_guard<std::mutex> operation_guard(operation_lock);
   Repo_entry selected;
-  if (!catalog_entry(name, &selected, error, catalog))
+  if (!catalog_entry(name, &selected, error, catalog, version))
     return false;
 
   std::string path= std::string(opt_plugin_dir) + FN_LIBCHAR + selected.soname;
@@ -857,8 +860,15 @@ static bool install(const std::string &name, std::string *error,
     bool is_loaded= loaded_version(selected.soname, &runtime_version);
     bool trusted= read_installed_version(selected.soname, &installed_version,
                                          &installed_sha256);
-    if (trusted && installed_version == selected.version &&
-        installed_sha256 == selected.sha256)
+    if (trusted && (installed_version != selected.version ||
+                    installed_sha256 != selected.sha256))
+    {
+      *error= selected.name + " " + installed_version +
+              " is already installed; use marina_update to install " +
+              selected.version;
+      return false;
+    }
+    if (trusted)
     {
       if (is_loaded)
       {
@@ -991,12 +1001,14 @@ static bool uninstall(const std::string &name, std::string *error,
   return true;
 }
 
+// With an explicit version, update also installs an older build.
 static bool update(const std::string &name, std::string *error,
-                   std::string *notice, const std::string &catalog= "")
+                   std::string *notice, const std::string &catalog,
+                   const std::string &version)
 {
   std::lock_guard<std::mutex> operation_guard(operation_lock);
   Repo_entry selected;
-  if (!catalog_entry(name, &selected, error, catalog))
+  if (!catalog_entry(name, &selected, error, catalog, version))
     return false;
 
   std::string final_path=
@@ -1442,7 +1454,8 @@ public:
         result= "Plugin name must not be NULL";
       else
       {
-        std::string name(arg->ptr(), arg->length()), error, notice, catalog;
+        std::string spec(arg->ptr(), arg->length()), name, version, error,
+            notice, catalog;
         StringBuffer<256> repo_buffer;
         String *repo_arg=
             arg_count == 2 ? args[1]->val_str(&repo_buffer) : NULL;
@@ -1454,20 +1467,22 @@ public:
         }
         if (!valid_repo)
           result= "Invalid or NULL repository name";
-        else if (!safe_name(name))
-          result= "Invalid plugin name";
+        else if (!repo_split_spec(spec, &name, &version) || !safe_name(name))
+          result= "Invalid plugin name or version";
+        else if (action == ACTION_UNINSTALL && !version.empty())
+          result= "marina_uninstall does not take a version";
         else
         {
           switch (action)
           {
           case ACTION_INSTALL:
-            succeeded= install(name, &error, &notice, catalog);
+            succeeded= install(name, &error, &notice, catalog, version);
             break;
           case ACTION_UNINSTALL:
             succeeded= uninstall(name, &error, &notice, catalog);
             break;
           case ACTION_UPDATE:
-            succeeded= update(name, &error, &notice, catalog);
+            succeeded= update(name, &error, &notice, catalog, version);
             break;
           }
           result= succeeded ? notice : error;
