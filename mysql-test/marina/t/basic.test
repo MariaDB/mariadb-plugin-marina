@@ -18,6 +18,28 @@ SELECT @@GLOBAL.marina_catalog_conflict;
 SET GLOBAL marina_catalog_conflict='LATEST';
 SET GLOBAL marina_catalog_conflict=DEFAULT;
 SELECT @@GLOBAL.marina_catalog_conflict;
+
+--echo # Federated trust policy is dynamic; the key directory is not
+SET GLOBAL marina_federated_trust='all';
+SELECT @@GLOBAL.marina_federated_trust;
+SET GLOBAL marina_federated_trust=2;
+SELECT @@GLOBAL.marina_federated_trust;
+--error ER_WRONG_VALUE_FOR_VAR
+SET GLOBAL marina_federated_trust='SOME';
+--error ER_WRONG_VALUE_FOR_VAR
+SET GLOBAL marina_federated_trust=3;
+SET GLOBAL marina_federated_trust=DEFAULT;
+SELECT @@GLOBAL.marina_federated_trust;
+--error ER_INCORRECT_GLOBAL_LOCAL_VAR
+SET GLOBAL marina_trusted_keys_dir='/tmp';
+CREATE USER marina_user@localhost;
+--connect (unprivileged, localhost, marina_user,,)
+--error ER_SPECIFIC_ACCESS_DENIED_ERROR,ER_WRONG_VALUE_FOR_VAR
+SET GLOBAL marina_federated_trust='ALL';
+--connection default
+--disconnect unprivileged
+DROP USER marina_user@localhost;
+SELECT @@GLOBAL.marina_federated_trust;
 SELECT PLUGIN_NAME, PLUGIN_TYPE
   FROM INFORMATION_SCHEMA.PLUGINS
   WHERE PLUGIN_NAME LIKE 'marina_%' AND PLUGIN_TYPE = 'FUNCTION'
@@ -48,3 +70,8 @@ SELECT marina_install('vmstat@');
 SELECT marina_install('vmstat@1.0', 'community');
 --error ER_UNKNOWN_ERROR
 SELECT marina_uninstall('vmstat@1.0');
+--echo # A federated catalog is named below the catalog that lists it
+--error ER_UNKNOWN_ERROR
+SELECT marina_install('vmstat', 'community/lefred');
+--error ER_UNKNOWN_ERROR
+SELECT marina_install('vmstat', 'community//lefred');

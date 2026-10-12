@@ -28,11 +28,15 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
+#include <condition_variable>
 #include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <set>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -60,7 +64,16 @@ struct Repo_entry
   std::string plugin_types, license, maturity, description, dependencies,
       message;
   std::string source_revision;
-  std::string certification, foundry_build;
+  /*
+    trust is the catalog's own label: verified, screened, community, or
+    commercial.
+  */
+  std::string trust, foundry_build;
+  /*
+    The Minisign key line of the federated catalog that signed this entry;
+    empty for a configured catalog.
+  */
+  std::string signer_key;
 };
 
 static std::mutex repo_lock;
@@ -68,10 +81,31 @@ static std::mutex operation_lock;
 static std::vector<Repo_entry> entries;
 static my_bool refresh_command;
 static my_bool auto_refresh= 1;
+/*
+  Background refresh: every refresh_interval seconds (0 turns it off, values
+  below REFRESH_INTERVAL_MIN count as that), measured from the last automatic
+  refresh. A failed refresh keeps the previous catalog, as SET GLOBAL
+  marina_refresh does.
+*/
+static const unsigned long REFRESH_INTERVAL_MIN= 60;
+static ulong refresh_interval= 0;
+static std::mutex refresher_lock;
+static std::condition_variable refresher_wake;
+static bool refresher_stop= false;
+static std::thread refresher;
 static char status_message[2048]= "Catalog has not been refreshed";
 static ulong repo_connect_timeout= 10;
 static ulong repo_transfer_timeout= 120;
 static ulong catalog_conflict= REPO_CONFLICT_NEWEST;
+/*
+  How federated catalogs' trust labels are read: LOCAL_KEYS keeps them when
+  the catalog's key is in trusted_keys_dir, ALL always, NONE never. The key
+  lines found in the directory at the last refresh are in trusted_keys.
+*/
+enum Trust_policy { TRUST_LOCAL_KEYS, TRUST_ALL, TRUST_NONE };
+static ulong federated_trust= TRUST_LOCAL_KEYS;
+static char *trusted_keys_dir;
+static std::set<std::string> trusted_keys;
 
 static void set_message(const std::string &s)
 {
@@ -290,8 +324,64 @@ static bool valid_revision(const std::string &s)
                      [](unsigned char c) { return std::isxdigit(c) != 0; });
 }
 
+/*
+  The optional "federation" list names other catalogs, read live, and the
+  Minisign key each one is verified with.
+*/
+static bool parse_federation(const std::string &json,
+                             std::vector<Repo_federation_member> *members,
+                             std::string *error)
+{
+  const char *list= NULL;
+  int list_len= 0;
+  enum json_types type=
+      json_get_object_key(json.data(), json.data() + json.size(),
+                          "federation", &list, &list_len);
+  if (type == JSV_NOTHING)
+    return true;
+  if (type != JSV_ARRAY)
+  {
+    *error= "Catalog federation must be a list";
+    return false;
+  }
+  for (int i= 0;; ++i)
+  {
+    const char *obj= NULL;
+    int len= 0;
+    type= json_get_array_item(list, list + list_len, i, &obj, &len);
+    if (type == JSV_NOTHING)
+      break;
+    Repo_federation_member member;
+    if (type != JSV_OBJECT || i >= 64)
+    {
+      *error= "Catalog federation must be a list of at most 64 catalogs";
+      return false;
+    }
+    if (!json_string_field(obj, len, "name", &member.name, true, error) ||
+        !json_string_field(obj, len, "catalog_url", &member.url, true,
+                           error) ||
+        !json_string_field(obj, len, "public_key", &member.key, true, error))
+      return false;
+    for (const Repo_federation_member &other : *members)
+      if (other.name == member.name)
+      {
+        *error= "Duplicate federated catalog: " + member.name;
+        return false;
+      }
+    if (!repo_name_valid(member.name) || !https_url(member.url) ||
+        !repo_federation_key_valid(member.key))
+    {
+      *error= "Invalid federated catalog in the federation list";
+      return false;
+    }
+    members->push_back(member);
+  }
+  return true;
+}
+
 static bool parse_catalog(const std::string &json,
-                          std::vector<Repo_entry> *parsed, std::string *error)
+                          std::vector<Repo_entry> *parsed, std::string *error,
+                          std::vector<Repo_federation_member> *members= NULL)
 {
   const char *plugins= NULL;
   int plugins_len= 0;
@@ -305,6 +395,8 @@ static bool parse_catalog(const std::string &json,
     *error= "Catalog root must be an object containing a plugins array";
     return false;
   }
+  if (members && !parse_federation(json, members, error))
+    return false;
   for (int i= 0;; ++i)
   {
     const char *obj= NULL;
@@ -319,6 +411,7 @@ static bool parse_catalog(const std::string &json,
       return false;
     }
     Repo_entry e;
+    std::string certification;
     std::string mysql_version;
     if (!json_string_field(obj, len, "mariadb_version", &e.mariadb_version,
                            false, error) ||
@@ -358,13 +451,23 @@ static bool parse_catalog(const std::string &json,
         !json_string_field(obj, len, "dependencies", &e.dependencies, false,
                            error) ||
         !json_string_field(obj, len, "message", &e.message, false, error) ||
-        !json_string_field(obj, len, "certification", &e.certification, false,
+        !json_string_field(obj, len, "trust", &e.trust, false, error) ||
+        !json_string_field(obj, len, "certification", &certification, false,
                            error) ||
         !json_string_field(obj, len, "foundry_build", &e.foundry_build, false,
                            error) ||
         !json_string_field(obj, len, "version_source_revision",
                            &e.source_revision, false, error))
       return false;
+    /*
+      Catalogs that predate "trust" say "certification": certified reads as
+      verified. Anything else, or nothing, is community.
+    */
+    if (e.trust.empty() && certification == "certified")
+      e.trust= "verified";
+    if (e.trust != "verified" && e.trust != "screened" &&
+        e.trust != "commercial")
+      e.trust= "community";
     /* Informational only: a malformed revision is dropped, not fatal. */
     if (!e.source_revision.empty() && !valid_revision(e.source_revision))
       e.source_revision.clear();
@@ -555,27 +658,92 @@ static bool configured_repositories(std::vector<Marina_repository> *out,
   return true;
 }
 
+/*
+  The key lines of the Minisign public keys (*.pub) in trusted_keys_dir. A
+  missing directory means none; a key file that is unreadable, or not
+  root-owned like trusted_key_file, is skipped with a warning.
+*/
+static std::set<std::string> read_trusted_keys(std::vector<std::string> *warnings)
+{
+  std::set<std::string> keys;
+  const std::string dir= trusted_keys_dir ? trusted_keys_dir : "";
+  if (dir.empty())
+    return keys;
+  DIR *handle= opendir(dir.c_str());
+  if (!handle)
+  {
+    if (errno != ENOENT)
+      warnings->push_back("Cannot read trusted_keys_dir " + dir + ": " +
+                          strerror(errno));
+    return keys;
+  }
+  std::vector<std::string> files;
+  while (struct dirent *item= readdir(handle))
+  {
+    const std::string name= item->d_name;
+    if (name.size() > 4 && name.compare(name.size() - 4, 4, ".pub") == 0)
+      files.push_back(dir + "/" + name);
+  }
+  closedir(handle);
+  std::sort(files.begin(), files.end());
+  for (const std::string &file : files)
+  {
+    std::string contents, error;
+    if (!read_trusted_key(&contents, &error, file.c_str()))
+    {
+      warnings->push_back("Trusted key " + file + " skipped: " + error);
+      continue;
+    }
+    for (const std::string &line : marina_text_lines(contents))
+      if (repo_federation_key_valid(line))
+        keys.insert(line);
+  }
+  return keys;
+}
+
 static bool refresh_repositories(const std::vector<Marina_repository> &repos,
                                  std::string *error)
 {
   std::vector<Repo_entry> combined;
   std::vector<std::string> failures;
+  /*
+    A federated catalog is verified with the key its parent's signed catalog
+    lists; a configured one with its local trusted_key_file.
+  */
   auto load= [](const Marina_repository &repo, std::vector<Repo_entry> *parsed,
+                std::vector<Repo_federation_member> *members,
                 std::string *error) {
-    std::string body, signature, public_key;
-    return read_trusted_key(&public_key, error, repo.key.c_str()) &&
-           fetch(repo.url, MAX_CATALOG_BYTES, &body, error) &&
-           fetch(repo.url + ".minisig", MAX_SIGNATURE_BYTES, &signature,
-                 error) &&
-           marina_verify_minisign(body, signature, public_key, error) &&
-           parse_catalog(body, parsed, error);
+    std::string body, signature, public_key= repo.public_key;
+    if (!(!public_key.empty() ||
+          read_trusted_key(&public_key, error, repo.key.c_str())) ||
+        !fetch(repo.url, MAX_CATALOG_BYTES, &body, error) ||
+        !fetch(repo.url + ".minisig", MAX_SIGNATURE_BYTES, &signature,
+               error) ||
+        !marina_verify_minisign(body, signature, public_key, error) ||
+        !parse_catalog(body, parsed, error, members))
+      return false;
+    /* A federated catalog ("parent/name") has its key as "comment\nkey\n". */
+    if (repo.name.find('/') != std::string::npos)
+    {
+      const std::string key= marina_text_lines(repo.public_key).back();
+      for (Repo_entry &entry : *parsed)
+        entry.signer_key= key;
+    }
+    return true;
   };
-  if (!repo_load_entries(repos, &combined, load, error, &failures))
+  std::vector<Repo_entry> previous;
+  {
+    std::lock_guard<std::mutex> guard(repo_lock);
+    previous= entries;
+  }
+  if (!repo_load_entries(repos, &combined, load, error, &failures, &previous))
     return false;
+  std::set<std::string> keys= read_trusted_keys(&failures);
   // Readers see one snapshot; a failed refresh leaves the previous entries
   // intact.
   std::lock_guard<std::mutex> guard(repo_lock);
   entries.swap(combined);
+  trusted_keys.swap(keys);
   error->clear();
   for (const std::string &failure : failures)
   {
@@ -691,17 +859,82 @@ static bool sql_soname(const char *command, const std::string &soname,
   return !failed;
 }
 
+/*
+  The trust of `e` under marina_federated_trust. A configured catalog's label
+  always stands: its key is configured locally. "commercial" always stands
+  too; it decides who may install (see catalog_entry()), not how far the
+  build is trusted. repo_lock must be held for trusted_keys.
+*/
+static std::string trust_of(const Repo_entry &e)
+{
+  if (e.signer_key.empty() || federated_trust == TRUST_ALL ||
+      e.trust == "commercial")
+    return e.trust;
+  if (federated_trust == TRUST_LOCAL_KEYS && trusted_keys.count(e.signer_key))
+    return e.trust;
+  return "community";
+}
+
+static int trust_rank(const std::string &trust)
+{
+  return trust == "verified" ? 2 : trust == "screened" ? 1 : 0;
+}
+
+/*
+  "name@verified" asks for the newest compatible verified build,
+  "name@screened" for a screened or verified one; "@certified" is the older
+  spelling of "@verified". The trust is the effective one (trust_of()).
+*/
 static bool catalog_entry(const std::string &name, Repo_entry *selected,
                           std::string *error, const std::string &catalog,
                           const std::string &version)
 {
   std::lock_guard<std::mutex> guard(repo_lock);
-  const Repo_entry *entry=
-      repo_select_entry(entries, name, catalog, compatible, error,
-                        static_cast<Repo_conflict_policy>(catalog_conflict),
-                        version);
+  Repo_conflict_policy policy=
+      static_cast<Repo_conflict_policy>(catalog_conflict);
+  const Repo_entry *entry;
+  const int required= version == "verified" || version == "certified" ? 2
+                      : version == "screened"                         ? 1
+                                                                      : 0;
+  std::vector<Repo_entry> trusted;
+  if (required)
+  {
+    const std::string label=
+        required == 2 ? "verified" : "screened or verified";
+    for (const Repo_entry &e : entries)
+      if (e.name == name && trust_rank(trust_of(e)) >= required)
+        trusted.push_back(e);
+    if (trusted.empty())
+    {
+      *error= "No build of '" + name + "' is " + label;
+      return false;
+    }
+    entry= repo_select_entry(trusted, name, catalog, compatible, error,
+                             policy);
+    if (!entry && error->rfind("No compatible catalog entry", 0) == 0)
+      *error= "No compatible " + label + " build of '" + name + "'" +
+              (catalog.empty() ? std::string()
+                               : " in catalog '" + catalog + "'");
+  }
+  else
+    entry= repo_select_entry(entries, name, catalog, compatible, error,
+                             policy, version);
   if (!entry)
     return false;
+  /*
+    A commercial build installs only where its catalog's key is present:
+    configured locally, or in marina_trusted_keys_dir for a federated catalog.
+  */
+  if (entry->trust == "commercial" && !entry->signer_key.empty() &&
+      !trusted_keys.count(entry->signer_key))
+  {
+    *error= "'" + name + "' is commercial: the public key of catalog '" +
+            entry->catalog + "' is not present in " +
+            (trusted_keys_dir && *trusted_keys_dir
+                 ? std::string(trusted_keys_dir)
+                 : std::string("marina_trusted_keys_dir"));
+    return false;
+  }
   *selected= *entry;
   if (entry->soname == "marina.so" || entry->soname == "marina_agent.so")
   {
@@ -756,6 +989,18 @@ static bool read_installed_version(const std::string &soname,
       catalog->assign(sha_end + 1, catalog_end - sha_end - 1);
   }
   return true;
+}
+
+/*
+  Whether `e` is the build Marina installed for its library: the catalog,
+  version, and checksum recorded at install time. Several catalog entries can
+  share a library file; only this one is the installed build.
+*/
+static bool installed_build(const Repo_entry &e)
+{
+  std::string version, sha256, catalog;
+  return read_installed_version(e.soname, &version, &sha256, &catalog) &&
+         version == e.version && sha256 == e.sha256 && catalog == e.catalog;
 }
 
 static bool write_installed_metadata(const Repo_entry &entry,
@@ -943,6 +1188,12 @@ static bool uninstall(const std::string &name, std::string *error,
     *error= "No catalog entry named '" + name + "'";
     return false;
   }
+  std::string within;
+  {
+    std::lock_guard<std::mutex> guard(repo_lock);
+    if (!repo_resolve_catalog(entries, catalog, &within, error))
+      return false;
+  }
   Repo_entry selected;
   selected.name= name;
   for (const std::string &soname : sonames)
@@ -956,12 +1207,12 @@ static bool uninstall(const std::string &name, std::string *error,
     std::string path= std::string(opt_plugin_dir) + FN_LIBCHAR + soname;
     if (lstat(path.c_str(), &st))
       continue;
-    if (!catalog.empty())
+    if (!within.empty())
     {
       std::string version, installed_catalog;
       if (!read_installed_version(soname, &version, NULL,
                                   &installed_catalog) ||
-          installed_catalog != catalog)
+          installed_catalog != within)
         continue;
     }
     if (!selected.soname.empty())
@@ -1001,12 +1252,38 @@ static bool uninstall(const std::string &name, std::string *error,
   return true;
 }
 
-// With an explicit version, update also installs an older build.
+// The catalog a plugin was installed from, or empty when Marina did not
+// install it.
+static std::string installed_from(const std::string &name)
+{
+  std::vector<std::string> sonames;
+  {
+    std::lock_guard<std::mutex> guard(repo_lock);
+    for (const Repo_entry &e : entries)
+      if (e.name == name &&
+          std::find(sonames.begin(), sonames.end(), e.soname) == sonames.end())
+        sonames.push_back(e.soname);
+  }
+  for (const std::string &soname : sonames)
+  {
+    std::string version, recorded;
+    if (read_installed_version(soname, &version, NULL, &recorded) &&
+        !recorded.empty())
+      return recorded;
+  }
+  return "";
+}
+
+// With an explicit version, update also installs an older build. Without a
+// catalog, it stays in the catalog the plugin was installed from.
 static bool update(const std::string &name, std::string *error,
-                   std::string *notice, const std::string &catalog,
+                   std::string *notice, const std::string &requested_catalog,
                    const std::string &version)
 {
   std::lock_guard<std::mutex> operation_guard(operation_lock);
+  std::string catalog= requested_catalog;
+  if (catalog.empty())
+    catalog= installed_from(name);
   Repo_entry selected;
   if (!catalog_entry(name, &selected, error, catalog, version))
     return false;
@@ -1147,6 +1424,14 @@ static int check_refresh(MYSQL_THD opaque_thd, st_mysql_sys_var *, void *save,
 static MYSQL_SYSVAR_BOOL(auto_refresh, auto_refresh, PLUGIN_VAR_RQCMDARG,
                          "Refresh the catalog when the plugin is initialized",
                          NULL, NULL, 1);
+static void update_refresh_interval(MYSQL_THD, st_mysql_sys_var *, void *var,
+                                    const void *save);
+static MYSQL_SYSVAR_ULONG(refresh_interval, refresh_interval,
+                          PLUGIN_VAR_RQCMDARG,
+                          "Refresh the catalogs every this many seconds; 0 "
+                          "turns automatic refresh off, values below 60 "
+                          "count as 60",
+                          NULL, update_refresh_interval, 0, 0, 31536000, 1);
 static MYSQL_SYSVAR_ULONG(connect_timeout, repo_connect_timeout,
                           PLUGIN_VAR_RQCMDARG,
                           "HTTPS connect timeout in seconds", NULL, NULL, 10,
@@ -1166,13 +1451,67 @@ static MYSQL_SYSVAR_ENUM(
     "requires one, NEWEST picks the highest version, FIRST picks the first "
     "configured catalog",
     NULL, NULL, REPO_CONFLICT_NEWEST, &catalog_conflict_typelib);
+static const char *federated_trust_names[]= {"LOCAL_KEYS", "ALL", "NONE",
+                                             NullS};
+static TYPELIB federated_trust_typelib= {
+    array_elements(federated_trust_names) - 1, "", federated_trust_names,
+    NULL};
+/* Only SUPER may change how far federated catalogs are trusted. */
+static int check_federated_trust(MYSQL_THD opaque_thd, st_mysql_sys_var *,
+                                 void *save, st_mysql_value *value)
+{
+  THD *thd= static_cast<THD *>(opaque_thd);
+  if (check_global_access(thd, SUPER_ACL, true))
+    return 1;
+  long long index= -1;
+  if (value->value_type(value) == MYSQL_VALUE_TYPE_STRING)
+  {
+    char buffer[32];
+    int length= sizeof(buffer);
+    const char *text= value->val_str(value, buffer, &length);
+    if (!text)
+      return 1;
+    std::string option(text, length);
+    std::transform(option.begin(), option.end(), option.begin(),
+                   [](unsigned char c) { return std::toupper(c); });
+    for (long long i= 0; federated_trust_names[i]; ++i)
+      if (option == federated_trust_names[i])
+        index= i;
+  }
+  else if (value->val_int(value, &index))
+    return 1;
+  if (index < 0 || index >= (long long) federated_trust_typelib.count)
+    return 1;
+  *static_cast<ulong *>(save)= (ulong) index;
+  return 0;
+}
+static void update_federated_trust(MYSQL_THD, st_mysql_sys_var *, void *var,
+                                   const void *save)
+{
+  std::lock_guard<std::mutex> guard(repo_lock);
+  *static_cast<ulong *>(var)= *static_cast<const ulong *>(save);
+}
+static MYSQL_SYSVAR_ENUM(
+    federated_trust, federated_trust, PLUGIN_VAR_RQCMDARG,
+    "Trust labels of federated catalogs: LOCAL_KEYS keeps them when the "
+    "catalog's key is in marina_trusted_keys_dir, ALL always, NONE never; "
+    "builds whose label is not kept count as community",
+    check_federated_trust, update_federated_trust, TRUST_LOCAL_KEYS,
+    &federated_trust_typelib);
+static MYSQL_SYSVAR_STR(
+    trusted_keys_dir, trusted_keys_dir,
+    PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG,
+    "Directory of Minisign public keys (*.pub): a federated catalog whose key "
+    "is there keeps its trust labels under marina_federated_trust=LOCAL_KEYS",
+    NULL, NULL, "/etc/mariadb/marina/trusted.d");
 static MYSQL_SYSVAR_BOOL(refresh, refresh_command, PLUGIN_VAR_OPCMDARG,
                          "Set to ON to refresh the catalog", check_refresh,
                          NULL, 0);
 static st_mysql_sys_var *repo_vars[]= {
     MYSQL_SYSVAR(auto_refresh), MYSQL_SYSVAR(connect_timeout),
     MYSQL_SYSVAR(transfer_timeout), MYSQL_SYSVAR(refresh),
-    MYSQL_SYSVAR(catalog_conflict), NULL};
+    MYSQL_SYSVAR(catalog_conflict), MYSQL_SYSVAR(refresh_interval),
+    MYSQL_SYSVAR(federated_trust), MYSQL_SYSVAR(trusted_keys_dir), NULL};
 
 static st_mysql_show_var repo_status[]= {
     {"marina_message", status_message, SHOW_CHAR}, {NULL, NULL, SHOW_UNDEF}};
@@ -1259,6 +1598,7 @@ static ST_FIELD_INFO fields[]= {
     Column("INSTALLED", Varchar(3), NOT_NULL),
     Column("LOADED", Varchar(3), NOT_NULL),
     Column("INSTALLED_VERSION", Varchar(255), NOT_NULL),
+    Column("INSTALLED_BUILD", Varchar(3), NOT_NULL),
     Column("PLUGIN_TYPES", Varchar(1024), NOT_NULL),
     Column("LICENSE", Varchar(255), NOT_NULL),
     Column("MATURITY", Varchar(255), NOT_NULL),
@@ -1273,8 +1613,13 @@ static ST_FIELD_INFO fields[]= {
     Column("DEPENDENCIES", Varchar(1024), NOT_NULL),
     Column("COMPATIBLE", Varchar(3), NOT_NULL),
     Column("SOURCE_REVISION", Varchar(64), NULLABLE),
-    /* Set by Marina staff during review; signed with the rest of the entry. */
-    Column("CERTIFICATION", Varchar(16), NOT_NULL),
+    /*
+      Set by Marina staff during review; signed with the rest of the entry.
+      TRUST is the label as it counts here (see trust_of()), DECLARED_TRUST
+      the catalog's own.
+    */
+    Column("TRUST", Varchar(16), NOT_NULL),
+    Column("DECLARED_TRUST", Varchar(16), NOT_NULL),
     Column("FOUNDRY_BUILD", Varchar(3), NOT_NULL),
     CEnd()};
 }
@@ -1316,6 +1661,8 @@ static int fill_table(THD *thd, TABLE_LIST *tables, COND *)
                                  is_installed ? "YES" : "NO",
                                  is_loaded ? "YES" : "NO",
                                  installed_version,
+                                 is_installed && installed_build(e) ? "YES"
+                                                                    : "NO",
                                  plugin_types,
                                  license,
                                  maturity,
@@ -1342,11 +1689,8 @@ static int fill_table(THD *thd, TABLE_LIST *tables, COND *)
                       system_charset_info);
     }
     constexpr uint FIRST_STAFF_FIELD= array_elements(values) + 1;
-    /* Only an exact "certified" counts: anything else, including a missing
-       field from an older catalog, is reported as unverified. */
-    const std::string staff[]= {
-        e.certification == "certified" ? "certified" : "unverified",
-        e.foundry_build == "yes" ? "YES" : "NO"};
+    const std::string staff[]= {trust_of(e), e.trust,
+                                e.foundry_build == "yes" ? "YES" : "NO"};
     for (uint i= 0; i < array_elements(staff); ++i)
       table->field[FIRST_STAFF_FIELD + i]->store(
           staff[i].data(), staff[i].size(), system_charset_info);
@@ -1362,6 +1706,49 @@ static int schema_init(void *p)
   schema->fields_info= Show::fields;
   schema->fill_table= fill_table;
   return 0;
+}
+
+static void refresher_loop()
+{
+  my_thread_init();
+  auto last= std::chrono::steady_clock::now();
+  std::unique_lock<std::mutex> lock(refresher_lock);
+  while (!refresher_stop)
+  {
+    if (!refresh_interval)
+    {
+      refresher_wake.wait(lock);
+      continue;
+    }
+    auto due= last + std::chrono::seconds(
+                         std::max(refresh_interval, REFRESH_INTERVAL_MIN));
+    if (std::chrono::steady_clock::now() < due)
+    {
+      refresher_wake.wait_until(lock, due);
+      continue;
+    }
+    lock.unlock();
+    std::string error;
+    if (!refresh(&error))
+      set_message("Automatic refresh failed: " + error);
+    else
+      set_message(error.empty()
+                      ? "Catalog refreshed automatically"
+                      : "Catalog refreshed automatically with warnings: " +
+                            error);
+    lock.lock();
+    last= std::chrono::steady_clock::now();
+  }
+  lock.unlock();
+  my_thread_end();
+}
+
+static void update_refresh_interval(MYSQL_THD, st_mysql_sys_var *, void *var,
+                                    const void *save)
+{
+  std::lock_guard<std::mutex> guard(refresher_lock);
+  *static_cast<ulong *>(var)= *static_cast<const ulong *>(save);
+  refresher_wake.notify_all();
 }
 
 static int lite_init(void *)
@@ -1387,11 +1774,20 @@ static int lite_init(void *)
   }
   else
     set_message("Ready; automatic catalog refresh is disabled");
+  refresher_stop= false;
+  refresher= std::thread(refresher_loop);
   return 0;
 }
 
 static int lite_deinit(void *)
 {
+  {
+    std::lock_guard<std::mutex> guard(refresher_lock);
+    refresher_stop= true;
+    refresher_wake.notify_all();
+  }
+  if (refresher.joinable())
+    refresher.join();
   curl_global_cleanup();
   return 0;
 }
@@ -1463,7 +1859,7 @@ public:
         if (repo_arg && !args[1]->null_value)
         {
           catalog.assign(repo_arg->ptr(), repo_arg->length());
-          valid_repo= repo_name_valid(catalog);
+          valid_repo= repo_catalog_valid(catalog);
         }
         if (!valid_repo)
           result= "Invalid or NULL repository name";

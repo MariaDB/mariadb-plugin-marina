@@ -118,6 +118,90 @@ Sections are kept in the order they are first read; this order is what
 `marina_catalog_conflict=FIRST` uses. Repository files are read on every refresh, so a new or changed repository
 takes effect after the next `SET GLOBAL marina_refresh=ON`.
 
+### Federated catalogs
+
+A signed catalog can list other catalogs in a `federation` list, each with its
+HTTPS URL and Minisign public key. On refresh, Marina reads those catalogs
+live, from their own URLs, and verifies each one with the key that the listing
+catalog signed. No key file is configured for them. Their builds appear in the
+catalog `<name>/<member>`: with `[marina:community]` configured and
+`community` federating `lefred`, lefred's plugins are in `community/lefred`.
+Federated catalogs can federate others in turn (`community/lefred/x`), up to
+three levels and 32 catalogs below one configured catalog; a catalog already on
+the path is not followed again.
+
+A catalog name selects that catalog only, not the catalogs it federates:
+`marina_install('vmstat', 'community')` considers only `community`'s own builds,
+and `marina_install('vmstat', 'community/lefred')` only lefred's. Without a
+catalog, every catalog is considered (`marina_catalog_conflict` decides between them).
+A name matching the end of exactly one federated catalog (`lefred`, or
+`lefred/x`) stands for it; when it matches several, the error lists them.
+
+When a federated catalog cannot be downloaded or fails verification, the refresh
+still succeeds: its builds from the previous refresh are kept and the message
+says which catalog could not be read. A failure of a configured catalog behaves
+as before.
+
+```sql
+SELECT marina_install('vmstat', 'community/lefred');
+SELECT marina_install('vmstat@1.2', 'lefred');
+```
+
+#### Trust labels of federated catalogs
+
+Every build carries a trust label set by its catalog's staff: `verified`,
+`screened`, `community`, or `commercial`. The key listed by the federating catalog proves
+that a federated build really comes from that catalog; it does not mean you
+accept that catalog's judgement of what is verified.
+`marina_federated_trust` decides:
+
+| Value | A federated catalog's labels are kept... |
+| --- | --- |
+| `LOCAL_KEYS` (default) | ...when its Minisign public key is also in `marina_trusted_keys_dir` (default `/etc/mariadb/marina/trusted.d`, the same folder `marina_agent` uses). |
+| `ALL` | ...always. |
+| `NONE` | ...never. |
+
+A build whose label is not kept counts as `community`, in the `TRUST` column
+and for `@verified` / `@screened`. The labels of the catalogs you configure
+always count. Only the catalog that set the label matters: for
+`community/lefred/partner`, partner's key is enough.
+
+To accept partner's labels, install its public key next to the others, with
+the same ownership rules as `trusted_key_file`, then refresh:
+
+```sh
+sudo install -d -o root -g root -m 0755 /etc/mariadb/marina/trusted.d
+sudo install -o root -g root -m 0644 partner.pub /etc/mariadb/marina/trusted.d/partner.pub
+```
+
+```sql
+SET GLOBAL marina_refresh=ON;
+SELECT CATALOG, NAME, TRUST, DECLARED_TRUST FROM information_schema.MARINA_CATALOG;
+```
+
+The directory is read at each refresh: every `*.pub` file in it counts, by its
+key, whatever its name. A key file that is not root-owned, or is group- or
+world-writable, is skipped and named in `marina_message`.
+
+#### Commercial builds
+
+A `commercial` label always counts, whatever `marina_federated_trust` says,
+and limits who can install the build: only servers where the public key of
+its catalog is present. A configured catalog's key always is (its
+`trusted_key_file`); a federated catalog's key must be in
+`marina_trusted_keys_dir`. Without it, `marina_install` and `marina_update`
+fail:
+
+```text
+'disks' is commercial: the public key of catalog 'community/lefred/partner' is not present in /etc/mariadb/marina/trusted.d
+```
+
+The vendor gives its customers that key; install it as shown above, then
+refresh. The key is not a secret, though: the federating catalog lists it,
+so anyone who looks it up can install it. It makes installing a commercial
+build a deliberate choice, not a licence check. `@verified` and `@screened`
+never pick a commercial build.
+
 ## SQL reference
 
 ### `INFORMATION_SCHEMA.MARINA_CATALOG`
@@ -133,6 +217,7 @@ One row per build in the loaded catalogs.
 | `INSTALLED` | `YES` when the library exists in the plugin directory. |
 | `LOADED` | `YES` when the server currently has the library loaded. |
 | `INSTALLED_VERSION` | Version recorded at installation, or reported by the loaded plugin. |
+| `INSTALLED_BUILD` | `YES` on the one entry Marina installed the library from: same catalog, version, and SHA-256. Entries that share the library file show `INSTALLED` = `YES` but `NO` here. Always `NO` for a library Marina did not install. |
 | `PLUGIN_TYPES` | Plugin types; taken from the loaded plugin when it is loaded. |
 | `LICENSE`, `MATURITY` | From the loaded plugin when loaded, otherwise from the catalog. |
 | `DESCRIPTION` | Catalog description. |
@@ -144,7 +229,8 @@ One row per build in the loaded catalogs.
 | `DEPENDENCIES` | Runtime dependencies to install separately. |
 | `COMPATIBLE` | `YES` when the build matches this server (see below). |
 | `SOURCE_REVISION` | Server source commit the build was compiled against, when the catalog provides it; otherwise `NULL`. |
-| `CERTIFICATION` | `certified` when Marina staff reviewed and certified the build; otherwise `unverified`, including for catalogs that predate the field. |
+| `TRUST` | `verified`, `screened`, `community`, or `commercial`: the build's trust label as it counts on this server. A federated catalog's label counts only as `marina_federated_trust` allows; otherwise this is `community`. `commercial` always counts. See [Trust labels of federated catalogs](#trust-labels-of-federated-catalogs). |
+| `DECLARED_TRUST` | The label the build's own catalog gives: `verified` (staff reviewed the code and tested the build), `screened` (automated checks passed), `community` (no review, and the default), or `commercial` (installs only where the catalog's key is present; see [Commercial builds](#commercial-builds)). Catalogs that predate the field say `certification`: `certified` reads as `verified`, anything else as `community`. |
 | `FOUNDRY_BUILD` | `YES` when MariaDB Foundry compiled the build from source. |
 
 A build is **compatible** when its architecture is `any` or the server's
@@ -165,7 +251,9 @@ last result is also kept in the `marina_message` status variable.
 | `marina_uninstall(name [, catalog])` | Unload the plugin and remove its library. The catalog is not needed: the library is found from any catalog that lists `name`. When given, only a plugin installed from that catalog is removed. |
 
 The `catalog` argument is needed only when more than one repository offers a
-compatible build with the same name.
+compatible build with the same name. It can name a federated catalog, as in
+`community/lefred` (see [Federated catalogs](#federated-catalogs)). Without a
+catalog, `marina_update` stays in the catalog the plugin was installed from.
 
 Without a version, each catalog offers its highest compatible
 `PLUGIN_VERSION`. Append `@version` to the name to choose a specific build
@@ -177,7 +265,14 @@ version; use `marina_update` to move to another version, including an older
 one. A later `marina_update` without a version moves to the newest build again.
 `marina_uninstall` does not take a version.
 
+`@verified` instead of a version picks the highest compatible build whose
+`TRUST` is `verified`; `@screened` accepts `screened` or `verified`.
+`@certified` is the older spelling of `@verified`. When no build of the plugin
+qualifies, the call fails with `No build of 'vmstat' is verified`; when some
+do but none is compatible (or none is in the given catalog), it says so.
+
 ```sql
+SELECT marina_install('vmstat@verified');
 SELECT marina_install('vmstat@1.2.0');
 SELECT marina_update('vmstat@1.1.0', 'internal');
 SELECT marina_install('vmstat', 'internal');
@@ -190,10 +285,13 @@ SELECT marina_uninstall('vmstat', 'internal');
 | Variable | Default | Description |
 | --- | --- | --- |
 | `marina_auto_refresh` | `ON` | Refresh the catalogs when the plugin is loaded. Changing it at runtime only affects the next load. |
+| `marina_refresh_interval` | `0` | Also refresh the catalogs in the background every this many seconds, counted from the previous automatic refresh. `0` turns it off; values from 1 to 59 count as 60. Takes effect at once when changed. Like `marina_refresh`, a failed refresh keeps the previous catalog and reports the error in the status message. |
 | `marina_refresh` | `OFF` | `SET GLOBAL marina_refresh=ON` refreshes the catalogs now. Requires `SUPER`. |
 | `marina_connect_timeout` | `10` | HTTPS connect timeout, in seconds (1-300). |
 | `marina_transfer_timeout` | `120` | HTTPS transfer timeout, in seconds (1-3600). |
 | `marina_catalog_conflict` | `NEWEST` | What `marina_install` and `marina_update` do when called without a catalog and the plugin (or the requested `name@version`) has a compatible build in more than one catalog. `ERROR` fails and lists the catalogs, `NEWEST` picks the highest `PLUGIN_VERSION` (the first configured catalog wins a tie), and `FIRST` picks the catalog whose `[marina:NAME]` section appears first in the option files. |
+| `marina_federated_trust` | `LOCAL_KEYS` | Whose trust labels federated catalogs keep: `LOCAL_KEYS` when the catalog's key is in `marina_trusted_keys_dir`, `ALL` always, `NONE` never. A label not kept counts as `community`. Takes effect at once. Requires `SUPER`. |
+| `marina_trusted_keys_dir` | `/etc/mariadb/marina/trusted.d` | Directory of Minisign public keys (`*.pub`, root-owned) whose federated catalogs keep their trust labels under `LOCAL_KEYS`. Read at each refresh; set it in the option file. Empty means none. |
 
 With `NEWEST`, any trusted catalog can take over a plugin name by publishing a
 higher version. Use `ERROR` or `FIRST` when catalogs from different publishers
@@ -238,6 +336,11 @@ result of `marina_install` and `marina_update`. Marina never manages
 
 - Catalogs are trusted only through the locally configured Minisign public key
   of their repository; a catalog URL alone grants nothing.
+- A federated catalog is trusted only through the public key listed by the
+  signed catalog that federates it, so trusting a catalog also trusts the
+  catalogs it federates. Their trust labels are a separate matter: by default
+  they count only when the federated catalog's own key is in
+  `marina_trusted_keys_dir`, which only root can change.
 - Only HTTPS URLs are accepted for catalogs and downloads.
 - Downloads must match the SHA-256 in the signed catalog.
 - Archive members must be safe relative paths to a regular file; symlinks,

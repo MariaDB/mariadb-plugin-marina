@@ -12,6 +12,7 @@ PLUGIN_VERSION	varchar(64)	NO		NULL
 INSTALLED	varchar(3)	NO		NULL	
 LOADED	varchar(3)	NO		NULL	
 INSTALLED_VERSION	varchar(255)	NO		NULL	
+INSTALLED_BUILD	varchar(3)	NO		NULL	
 PLUGIN_TYPES	varchar(1024)	NO		NULL	
 LICENSE	varchar(255)	NO		NULL	
 MATURITY	varchar(255)	NO		NULL	
@@ -26,7 +27,8 @@ ARCHIVE_MEMBER	varchar(1024)	NO		NULL
 DEPENDENCIES	varchar(1024)	NO		NULL	
 COMPATIBLE	varchar(3)	NO		NULL	
 SOURCE_REVISION	varchar(64)	YES		NULL	
-CERTIFICATION	varchar(16)	NO		NULL	
+TRUST	varchar(16)	NO		NULL	
+DECLARED_TRUST	varchar(16)	NO		NULL	
 FOUNDRY_BUILD	varchar(3)	NO		NULL	
 SELECT COUNT(*) FROM INFORMATION_SCHEMA.MARINA_CATALOG;
 COUNT(*)
@@ -39,8 +41,11 @@ Variable_name	Value
 marina_auto_refresh	OFF
 marina_catalog_conflict	NEWEST
 marina_connect_timeout	10
+marina_federated_trust	LOCAL_KEYS
 marina_refresh	OFF
+marina_refresh_interval	0
 marina_transfer_timeout	120
+marina_trusted_keys_dir	/etc/mariadb/marina/trusted.d
 SET GLOBAL marina_catalog_conflict='first';
 SELECT @@GLOBAL.marina_catalog_conflict;
 @@GLOBAL.marina_catalog_conflict
@@ -55,6 +60,35 @@ SET GLOBAL marina_catalog_conflict=DEFAULT;
 SELECT @@GLOBAL.marina_catalog_conflict;
 @@GLOBAL.marina_catalog_conflict
 NEWEST
+# Federated trust policy is dynamic; the key directory is not
+SET GLOBAL marina_federated_trust='all';
+SELECT @@GLOBAL.marina_federated_trust;
+@@GLOBAL.marina_federated_trust
+ALL
+SET GLOBAL marina_federated_trust=2;
+SELECT @@GLOBAL.marina_federated_trust;
+@@GLOBAL.marina_federated_trust
+NONE
+SET GLOBAL marina_federated_trust='SOME';
+ERROR 42000: Variable 'marina_federated_trust' can't be set to the value of 'SOME'
+SET GLOBAL marina_federated_trust=3;
+ERROR 42000: Variable 'marina_federated_trust' can't be set to the value of '3'
+SET GLOBAL marina_federated_trust=DEFAULT;
+SELECT @@GLOBAL.marina_federated_trust;
+@@GLOBAL.marina_federated_trust
+LOCAL_KEYS
+SET GLOBAL marina_trusted_keys_dir='/tmp';
+ERROR HY000: Variable 'marina_trusted_keys_dir' is a read only variable
+CREATE USER marina_user@localhost;
+connect  unprivileged, localhost, marina_user,,;
+SET GLOBAL marina_federated_trust='ALL';
+Got one of the listed errors
+connection default;
+disconnect unprivileged;
+DROP USER marina_user@localhost;
+SELECT @@GLOBAL.marina_federated_trust;
+@@GLOBAL.marina_federated_trust
+LOCAL_KEYS
 SELECT PLUGIN_NAME, PLUGIN_TYPE
 FROM INFORMATION_SCHEMA.PLUGINS
 WHERE PLUGIN_NAME LIKE 'marina_%' AND PLUGIN_TYPE = 'FUNCTION'
@@ -85,3 +119,8 @@ SELECT marina_install('vmstat@1.0', 'community');
 ERROR HY000: MARINA: No compatible build of 'vmstat' version '1.0'
 SELECT marina_uninstall('vmstat@1.0');
 ERROR HY000: MARINA: marina_uninstall does not take a version
+# A federated catalog is named below the catalog that lists it
+SELECT marina_install('vmstat', 'community/lefred');
+ERROR HY000: MARINA: No compatible catalog entry named 'vmstat'
+SELECT marina_install('vmstat', 'community//lefred');
+ERROR HY000: MARINA: Invalid or NULL repository name
