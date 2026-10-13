@@ -446,8 +446,9 @@ static int repo_compare_versions(const std::string &a, const std::string &b)
   return j < b.size() ? -1 : 0;
 }
 
-// Split a "name[@version]" argument; the version is empty when none is given.
-// '@' is not a valid name character, so the split is unambiguous.
+// Split a "name[@version][@label]" argument; the version is empty when none
+// is given, and keeps a trust label after it ("1.2@community"). '@' is not a
+// valid name character, so the split is unambiguous.
 static bool repo_split_spec(const std::string &spec, std::string *name,
                             std::string *version)
 {
@@ -457,7 +458,14 @@ static bool repo_split_spec(const std::string &spec, std::string *name,
   if (at == std::string::npos)
     return repo_name_valid(*name);
   version->assign(spec, at + 1, std::string::npos);
-  return repo_name_valid(*name) && repo_name_valid(*version);
+  size_t label= version->find('@');
+  if (label == std::string::npos)
+    return repo_name_valid(*name) && repo_name_valid(*version);
+  const std::string trust= version->substr(label + 1);
+  return repo_name_valid(*name) &&
+         repo_name_valid(version->substr(0, label)) &&
+         (trust == "verified" || trust == "certified" ||
+          trust == "screened" || trust == "community");
 }
 
 // Return a matching compatible entry. Each catalog contributes its highest

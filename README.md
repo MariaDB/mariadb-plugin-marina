@@ -78,7 +78,8 @@ but any HTTPS location serving a signed `catalog.json` works.
    SELECT NAME, CATALOG, PLUGIN_VERSION, PLUGIN_TYPES, COMPATIBLE
      FROM information_schema.MARINA_CATALOG
     WHERE COMPATIBLE = 'YES';
-   SELECT marina_install('disk_size_info');
+   SELECT marina_install('disk_size_info');            -- a verified build
+   SELECT marina_install('disk_size_info@community');  -- any label
    ```
 
 ## Configuring repositories
@@ -162,7 +163,8 @@ accept that catalog's judgement of what is verified.
 | `NONE` | ...never. |
 
 A build whose label is not kept counts as `community`, in the `TRUST` column
-and for `@verified` / `@screened`. The labels of the catalogs you configure
+and when installing: a federated `verified` build whose key you don't trust
+needs `@community`. The labels of the catalogs you configure
 always count. Only the catalog that set the label matters: for
 `community/lefred/partner`, partner's key is enough.
 
@@ -199,8 +201,8 @@ fail:
 The vendor gives its customers that key; install it as shown above, then
 refresh. The key is not a secret, though: the federating catalog lists it,
 so anyone who looks it up can install it. It makes installing a commercial
-build a deliberate choice, not a licence check. `@verified` and `@screened`
-never pick a commercial build.
+build a deliberate choice, not a licence check. A name without a label
+accepts commercial builds; `@verified` and `@screened` never pick one.
 
 ## SQL reference
 
@@ -212,6 +214,7 @@ One row per build in the loaded catalogs.
 | --- | --- |
 | `NAME` | Plugin name, as used by the SQL functions. |
 | `CATALOG` | Repository (`[marina:NAME]`) the build comes from. |
+| `ORIGIN` | For a build this catalog copied from another Marina catalog through a Proxy or Cherry pick source: the source's name and the origin's URL, as `partner (https://partner.example/)`. Empty for the catalog's own builds. |
 | `REPOSITORY` | Source repository URL of the plugin. |
 | `PLUGIN_VERSION` | Version published in the catalog. |
 | `INSTALLED` | `YES` when the library exists in the plugin directory. |
@@ -246,8 +249,8 @@ last result is also kept in the `marina_message` status variable.
 
 | Function | Effect |
 | --- | --- |
-| `marina_install(name[@version] [, catalog])` | Download, verify, write, and load the plugin. |
-| `marina_update(name[@version] [, catalog])` | Replace an installed plugin with the catalog's build. With a version, this can also downgrade. |
+| `marina_install(name[@version][@label] [, catalog])` | Download, verify, write, and load the plugin. Only a `verified` (or `commercial`) build, unless a label says otherwise. |
+| `marina_update(name[@version][@label] [, catalog])` | Replace an installed plugin with the catalog's build. With a version, this can also downgrade. Same labels as `marina_install`. |
 | `marina_uninstall(name [, catalog])` | Unload the plugin and remove its library. The catalog is not needed: the library is found from any catalog that lists `name`. When given, only a plugin installed from that catalog is removed. |
 
 The `catalog` argument is needed only when more than one repository offers a
@@ -265,15 +268,32 @@ version; use `marina_update` to move to another version, including an older
 one. A later `marina_update` without a version moves to the newest build again.
 `marina_uninstall` does not take a version.
 
-`@verified` instead of a version picks the highest compatible build whose
-`TRUST` is `verified`; `@screened` accepts `screened` or `verified`.
-`@certified` is the older spelling of `@verified`. When no build of the plugin
-qualifies, the call fails with `No build of 'vmstat' is verified`; when some
-do but none is compatible (or none is in the given catalog), it says so.
+By default `marina_install` and `marina_update` accept only builds whose
+`TRUST` is `verified`, or `commercial`, so a build nobody reviewed is never
+installed by accident. A trust label at the end of the name changes that:
+
+| Label | Accepts |
+| --- | --- |
+| none | `verified` and `commercial` |
+| `@verified` | `verified` only (`@certified` is the older spelling) |
+| `@screened` | `screened` and `verified` |
+| `@community` | any label |
+
+The label comes after the version when both are given: `vmstat@1.2.0@community`.
+Without a version, the highest compatible build that the label accepts is
+chosen. When no build of the plugin qualifies, the call fails with
+`No build of 'vmstat' is verified: add @community to the name to accept any label`;
+when some do but none is compatible (or none is in the given catalog), it says
+so. With a version, a build below the label fails with
+`'vmstat' 1.2.0 is community, not verified: use 'vmstat@1.2.0@community' to install it`.
+An update asks again: a plugin installed with `@community` is updated with
+`marina_update('vmstat@community')`.
 
 ```sql
-SELECT marina_install('vmstat@verified');
-SELECT marina_install('vmstat@1.2.0');
+SELECT marina_install('vmstat');
+SELECT marina_install('vmstat@screened');
+SELECT marina_install('vmstat@community');
+SELECT marina_install('vmstat@1.2.0@community');
 SELECT marina_update('vmstat@1.1.0', 'internal');
 SELECT marina_install('vmstat', 'internal');
 SELECT marina_update('vmstat', 'internal');
