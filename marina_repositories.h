@@ -609,6 +609,37 @@ repo_dependencies(const std::string &dependencies, const std::string &self)
   return result;
 }
 
+// The first item of `dependencies` that starts as a constraint on a plugin
+// but doesn't parse, such as "profiler=>2.0.0", or "" when there is none.
+static inline std::string
+repo_invalid_dependency(const std::string &dependencies)
+{
+  auto name_char= [](unsigned char c) {
+    return isalnum(c) || c == '_' || c == '-';
+  };
+  size_t begin= 0;
+  while (begin <= dependencies.size())
+  {
+    size_t end= dependencies.find(',', begin);
+    if (end == std::string::npos)
+      end= dependencies.size();
+    std::string item= dependencies.substr(begin, end - begin);
+    begin= end + 1;
+    item.erase(0, item.find_first_not_of(" \t\r\n"));
+    item.erase(item.find_last_not_of(" \t\r\n") + 1);
+    size_t i= 0;
+    while (i < item.size() && name_char(item[i]))
+      ++i;
+    size_t j= i;
+    while (j < item.size() && item[j] == ' ')
+      ++j;
+    if (i > 0 && j < item.size() && strchr("<>=!~^", item[j]) &&
+        repo_dependencies(item, "").empty())
+      return item;
+  }
+  return "";
+}
+
 // "profiler>0.1.0", or "profiler" without a constraint.
 static std::string repo_dependency_text(const Repo_dependency &dependency)
 {
