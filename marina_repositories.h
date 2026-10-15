@@ -16,6 +16,7 @@
 #include <fstream>
 #include <map>
 #include <cctype>
+#include <cstring>
 #include <cstdlib>
 
 struct Marina_repository
@@ -27,6 +28,8 @@ struct Marina_repository
   std::string public_key;
   // Position of the section's first appearance across the option files.
   size_t order;
+  // license_key_file: the license key for this catalog's encrypted builds.
+  std::string license_key;
 
   Marina_repository() : enabled(true), order(0) {}
   Marina_repository(const std::string &repository_name,
@@ -337,6 +340,8 @@ static bool repo_read_cnf(const std::string &path,
       value= value.substr(1, value.size() - 2);
     if (key == "catalog_url")
       (*repos)[group].url= value;
+    else if (key == "license_key_file")
+      (*repos)[group].license_key= value;
     else if (key == "trusted_key_file")
       (*repos)[group].key= value;
     else if (key == "enabled")
@@ -536,5 +541,95 @@ repo_select_entry(const std::vector<Entry> &entries, const std::string &name,
       if (repo_compare_versions(candidate->version, selected->version) > 0)
         selected= candidate;
   return selected;
+}
+
+// One plugin a catalog entry's free-text dependencies name, with an optional
+// version constraint: "profiler", "profiler>0.1.0", "profiler <= 2.1.0".
+struct Repo_dependency
+{
+  std::string name, op, version;
+};
+
+// The comma-separated items of `dependencies` that are a plugin name with an
+// optional constraint (>=, <=, >, <, =), other than the entry's own name. A
+// name can appear more than once ("profiler>=1.0, profiler<2.0"); every
+// constraint applies. Other text ("libcurl 7.68 or later") is only shown.
+static std::vector<Repo_dependency>
+repo_dependencies(const std::string &dependencies, const std::string &self)
+{
+  std::vector<Repo_dependency> result;
+  auto name_char= [](unsigned char c) {
+    return isalnum(c) || c == '_' || c == '-';
+  };
+  auto version_char= [&](unsigned char c) {
+    return name_char(c) || c == '.' || c == '+' || c == '~';
+  };
+  size_t begin= 0;
+  while (begin <= dependencies.size())
+  {
+    size_t end= dependencies.find(',', begin);
+    if (end == std::string::npos)
+      end= dependencies.size();
+    std::string item= dependencies.substr(begin, end - begin);
+    begin= end + 1;
+    item.erase(0, item.find_first_not_of(" \t\r\n"));
+    item.erase(item.find_last_not_of(" \t\r\n") + 1);
+    size_t i= 0;
+    while (i < item.size() && name_char(item[i]))
+      ++i;
+    Repo_dependency dependency;
+    dependency.name= item.substr(0, i);
+    while (i < item.size() && item[i] == ' ')
+      ++i;
+    for (const char *op : {">=", "<=", ">", "<", "="})
+      if (item.compare(i, strlen(op), op) == 0)
+      {
+        dependency.op= op;
+        i+= strlen(op);
+        break;
+      }
+    while (!dependency.op.empty() && i < item.size() && item[i] == ' ')
+      ++i;
+    dependency.version= dependency.op.empty() ? "" : item.substr(i);
+    bool valid= !dependency.name.empty() && dependency.name.size() <= 128 &&
+                dependency.name != self &&
+                (dependency.op.empty() ? i == item.size()
+                                       : !dependency.version.empty() &&
+                                             dependency.version.size() <= 128);
+    for (unsigned char c : dependency.version)
+      valid= valid && version_char(c);
+    bool seen= false;
+    for (const Repo_dependency &other : result)
+      seen= seen ||
+            (other.name == dependency.name && other.op == dependency.op &&
+             other.version == dependency.version);
+    if (valid && !seen)
+      result.push_back(dependency);
+  }
+  return result;
+}
+
+// "profiler>0.1.0", or "profiler" without a constraint.
+static std::string repo_dependency_text(const Repo_dependency &dependency)
+{
+  return dependency.name + dependency.op + dependency.version;
+}
+
+// Whether `version` meets the constraint of `dependency`.
+static bool repo_dependency_matches(const Repo_dependency &dependency,
+                                    const std::string &version)
+{
+  if (dependency.op.empty())
+    return true;
+  int order= repo_compare_versions(version, dependency.version);
+  if (dependency.op == ">=")
+    return order >= 0;
+  if (dependency.op == "<=")
+    return order <= 0;
+  if (dependency.op == ">")
+    return order > 0;
+  if (dependency.op == "<")
+    return order < 0;
+  return order == 0;
 }
 #endif
