@@ -13,7 +13,10 @@ SELECT marina_install('disk_size_info');
 
 Every catalog is verified with Minisign against a public key you trust locally,
 and every download is checked against the SHA-256 recorded in that signed
-catalog before anything is written to the plugin directory.
+catalog. The server never writes into its plugin directory itself: a small
+installer, `marina_tool`, verifies the build again and writes it, so the plugin
+directory stays root-owned and read-only for `mariadbd` (see
+[The installer](#the-installer-marina_tool)).
 
 Marina has two MariaDB modules:
 
@@ -33,13 +36,24 @@ but any HTTPS location serving a signed `catalog.json` works.
 
 ## Quick start
 
-1. **Install the plugin library.** Download the build for your MariaDB version
-   from the releases
-   and copy `marina.so` into the server's plugin directory:
+1. **Install the plugin library and its installer.** Download the build for
+   your MariaDB version from the releases, copy `marina.so` into the server's
+   plugin directory, and `marina_tool` into a `marina_tool_dir` directory there,
+   set-user-ID root, in a directory only the server's user can enter:
 
    ```sql
    SELECT @@plugin_dir;
    ```
+
+   ```sh
+   PLUGIN_DIR=/usr/lib64/mysql/plugin   # the value of @@plugin_dir
+   sudo install -o root -g root -m 0755 marina.so "$PLUGIN_DIR/"
+   sudo install -d -o mysql -g root -m 0700 "$PLUGIN_DIR/marina_tool_dir"
+   sudo install -o root -g root -m 4755 marina_tool "$PLUGIN_DIR/marina_tool_dir/"
+   ```
+
+   With systemd, also let the installer write the plugin directory (see
+   [systemd](#systemd-selinux-and-apparmor)).
 
 2. **Trust a catalog.** Obtain the catalog's Minisign public key through a
    channel you trust, and install it where only root can change it:
@@ -229,6 +243,91 @@ A federated catalog has no `[marina:NAME]` section, so its keys go in
 `marina_license_dir`. The key is never an SQL argument, so it stays out of the logs. See
 [Encrypted commercial plugins](https://github.com/MariaDB/marina-server/blob/main/docs/encrypted-plugins.md) for the vendor side and the file format.
 
+## The installer, `marina_tool`
+
+`mariadbd` must never be able to write into its plugin directory: anyone who
+took control of the server, through SQL or a bug, could otherwise plant a
+library that every later start would load. So the plugin directory stays owned
+by root and read-only for the server's user, and the only part of Marina that
+writes there is `marina_tool`, a small executable started by the plugin with
+`posix_spawn()`, in the same way `auth_pam` starts `auth_pam_tool`. The same
+tool serves the other Marina modules (`marina_agent`, `component_marina`, and
+`component_marina_agent`), which build it from an identical copy in their
+`tool/` directory; for the agents it verifies the assigned catalog with the
+key file they name, which must be root-owned and under `/etc`:
+
+| Path | Owner and mode |
+| --- | --- |
+| `<plugin_dir>` | `root:root`, `0755` |
+| `<plugin_dir>/marina_tool_dir` | the server's user (`mysql`), `0700`: no other user can run the tool |
+| `<plugin_dir>/marina_tool_dir/marina_tool` | `root:root`, `4755` (set-user-ID root) |
+
+The plugin still downloads the build, checks its `sha256`, decrypts it, and
+extracts the library from a `tar.gz`. It then hands the library to the tool,
+with the signed catalogs it came from. The tool takes nothing the server says
+on trust:
+
+- It reads the `[marina:NAME]` sections itself, from `/etc/my.cnf` and
+  `/etc/mysql/my.cnf` (or the server's `--defaults-file`), the
+  `--defaults-extra-file`, and their `!include` files, keeping only files
+  owned by root and not writable by their group or other users. Repositories
+  configured in `$MARIADB_HOME/my.cnf` or `~/.my.cnf` cannot be installed from.
+- It verifies the configured catalog with its `trusted_key_file`, and each
+  federated catalog with the key its verified parent lists.
+- It refuses a catalog signed before one it has already used, so an old,
+  validly signed catalog cannot bring back a build that was withdrawn. It
+  keeps the newest signature time of each catalog in
+  `<plugin_dir>/.marina.catalogs`; a catalog re-signed with an earlier clock
+  needs that line removed.
+- It finds the build in the verified catalog by name, version, soname, and
+  `sha256`, and checks the library against the checksum signed for exactly
+  that file: `sha256` for a plain `.so`, `plain_sha256` for an encrypted build,
+  `archive_member_sha256` for a library inside a `tar.gz`. A `tar.gz` build
+  from a catalog that predates `archive_member_sha256` cannot be installed
+  until its publisher imports it again.
+- It writes only `<soname>`, `<soname>.marina.meta`, and their update backups,
+  root-owned, and never replaces or removes a library Marina did not install.
+- The plugin directory is the parent of the tool's own directory, never a
+  path the server passes, and must be owned by root and closed to others.
+
+The tool does not apply trust labels or dependencies: a `SUPER` user may
+choose `@community` builds anyway, so those checks stay in the plugin.
+
+### systemd, SELinux, and AppArmor
+
+`mariadb.service` sets `ProtectSystem=full`, which makes `/usr` read-only for the
+server and every process it starts, the tool included. Allow writes to the
+plugin directory only; file ownership still keeps the server's user out:
+
+```sh
+sudo systemctl edit mariadb
+```
+
+```ini
+[Service]
+ReadWritePaths=/usr/lib64/mysql/plugin
+```
+
+Under SELinux, the tool runs in the server's `mysqld_t` domain, which may not
+write `lib_t` files: give it a domain that can, or label the plugin directory
+for it. Under AppArmor, the `mysqld` profile needs an exec rule for the tool
+with the same rights. A file system mounted `nosuid`, which is the default for
+removable media and for many container volumes, and a container that sets
+`no-new-privileges` both ignore the set-user-ID bit: the tool then says it is
+not running as the owner of the plugin directory. Keep the plugin directory on
+a file system that allows set-user-ID programs, or, in a container that
+forbids them, install plugins when the image is built.
+
+### Testing the installer
+
+`tests/tool.py` drives `marina_tool` as the plugin does, without a server.
+Run as a regular user, the tool trusts files owned by that user as well as by
+root:
+
+```sh
+python3 tests/tool.py build/plugin/marina/marina_tool
+```
+
 ## SQL reference
 
 ### `INFORMATION_SCHEMA.MARINA_CATALOG`
@@ -358,21 +457,23 @@ reported in `marina_message`; the others remain usable. If every repository
 fails, the refresh fails and the previously loaded catalog is kept.
 
 **Install.** The build is downloaded, its SHA-256 compared with the signed
-catalog, the library extracted when the build is a `tar.gz` archive, and the
-result written atomically to the plugin directory before
-`INSTALL SONAME` loads it. Marina records the installed version, checksum, and
-catalog next to the library in `<soname>.marina.meta`. If a library with the
-same name already exists without matching Marina metadata, installation
+catalog, and the library extracted when the build is a `tar.gz` archive.
+`marina_tool` verifies it again and writes it atomically to the plugin
+directory before `INSTALL SONAME` loads it, with the installed version,
+checksum, and catalog next to it in `<soname>.marina.meta`. If a library with
+the same name already exists without matching Marina metadata, installation
 stops instead of overwriting it.
 
-**Update.** The new build is downloaded and verified while the current version
-keeps running. The old library is then unloaded, moved aside to
-`<soname>.marina.backup`, and replaced. If writing or loading the new version
-fails, the previous library is restored and loaded again. A plugin that was not
-loaded before the update stays unloaded.
+**Update.** Only a plugin Marina installed can be updated. The new build is
+downloaded and verified while the current version keeps running. The old
+library is then unloaded, moved aside to `<soname>.marina.backup`, and
+replaced. If writing or loading the new version fails, the previous library is
+restored and loaded again. A plugin that was not loaded before the update
+stays unloaded.
 
-**Uninstall.** The plugin is unloaded if it is loaded, then its library and
-metadata file are removed.
+**Uninstall.** Only a plugin Marina installed can be uninstalled: the plugin
+is unloaded if it is loaded, then its library and metadata file are removed.
+A library installed by other means is left to whoever installed it.
 
 **Dependencies.** `marina_install` and `marina_update` refuse a build while a
 catalog plugin named in its `DEPENDENCIES` is not loaded, or is loaded in a
@@ -404,6 +505,9 @@ result of `marina_install` and `marina_update`. Marina never manages
   `marina_trusted_keys_dir`, which only root can change.
 - Only HTTPS URLs are accepted for catalogs and downloads.
 - Downloads must match the SHA-256 in the signed catalog.
+- The server cannot write into its plugin directory; `marina_tool` writes
+  there after verifying each build against the signed catalogs itself (see
+  [The installer](#the-installer-marina_tool)).
 - Archive members must be safe relative paths to a regular file; symlinks,
   hard links, and path traversal are refused.
 - Size limits: catalog 4 MiB, signature 16 KiB, public key 4 KiB, plugin
@@ -412,7 +516,7 @@ result of `marina_install` and `marina_update`. Marina never manages
 
 Anyone who can change the server's option files or the trusted key files can
 choose which catalogs are trusted, so keep them root-owned and not writable by
-the `mysql` user.
+the `mysql` user; `marina_tool` ignores the ones that are not.
 
 ## Building from source or using the Foundry
 
@@ -424,6 +528,10 @@ git clone https://github.com/MariaDB/mariadb-plugin-marina.git /path/to/server/p
 cmake -S /path/to/server -B build
 cmake --build build --target marina
 ```
+
+The `marina` target also builds `marina_tool`. `make install` puts it in
+`<plugin_dir>/marina_tool_dir`, and the server RPM gives it the ownership and
+modes above; elsewhere, set them as in the [Quick start](#quick-start).
 
 It uses `MARIADB_ADD_PLUGIN` when the MariaDB plugin infrastructure (MariaDB
 Foundry) is available and falls back to `MYSQL_ADD_PLUGIN` otherwise.

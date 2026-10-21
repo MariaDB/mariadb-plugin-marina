@@ -9,6 +9,7 @@
 #include <wolfssl/wolfcrypt/blake2.h>
 #include <wolfssl/wolfcrypt/coding.h>
 #include <wolfssl/wolfcrypt/ed25519.h>
+#include <wolfssl/wolfcrypt/sha256.h>
 #include <cstring>
 #include <vector>
 
@@ -76,6 +77,33 @@ static bool blake2b_digest(const std::string &message,
                           reinterpret_cast<const byte *>(message.data()),
                           (word32) message.size()) == 0 &&
          wc_Blake2bFinal(&context, digest, 64) == 0;
+}
+
+
+static std::string marina_hex(const unsigned char *digest, size_t length)
+{
+  static const char hex[]= "0123456789abcdef";
+  std::string result(length * 2, '0');
+  for (size_t i= 0; i < length; ++i)
+  {
+    result[i * 2]= hex[digest[i] >> 4];
+    result[i * 2 + 1]= hex[digest[i] & 15];
+  }
+  return result;
+}
+
+std::string marina_sha256_hex(const std::string &data)
+{
+  unsigned char digest[WC_SHA256_DIGEST_SIZE];
+  wc_Sha256 context;
+  if (wc_InitSha256(&context) != 0)
+    return std::string();
+  bool ok= wc_Sha256Update(&context,
+                           reinterpret_cast<const byte *>(data.data()),
+                           (word32) data.size()) == 0 &&
+           wc_Sha256Final(&context, digest) == 0;
+  wc_Sha256Free(&context);
+  return ok ? marina_hex(digest, sizeof(digest)) : std::string();
 }
 
 #include "marina_crypto_minisign.inc"

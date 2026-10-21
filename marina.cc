@@ -18,6 +18,7 @@
 #include <sql_plugin.h>
 #include <mysql/plugin_function.h>
 #include "marina_crypto.h"
+#include "marina_tool.h"
 
 #include <curl/curl.h>
 #include <archive.h>
@@ -90,6 +91,13 @@ struct Repo_entry
 static std::mutex repo_lock;
 static std::mutex operation_lock;
 static std::vector<Repo_entry> entries;
+/*
+  The verified body and Minisign signature of every loaded catalog, by
+  catalog name: marina_tool verifies them again before writing a build.
+*/
+typedef std::map<std::string, std::pair<std::string, std::string>>
+    Catalog_proofs;
+static Catalog_proofs catalog_proofs;
 static my_bool refresh_command;
 static my_bool auto_refresh= 1;
 /*
@@ -171,7 +179,7 @@ static bool fetch(const std::string &url, size_t limit, std::string *out,
   curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
   curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
   curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
-#ifdef CURLOPT_PROTOCOLS_STR
+#if LIBCURL_VERSION_NUM >= 0x075500 /* 7.85.0: CURLOPT_PROTOCOLS_STR */
   curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "https");
   curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "https");
 #else
@@ -739,13 +747,15 @@ static bool refresh_repositories(const std::vector<Marina_repository> &repos,
 {
   std::vector<Repo_entry> combined;
   std::vector<std::string> failures;
+  Catalog_proofs proofs;
   /*
     A federated catalog is verified with the key its parent's signed catalog
     lists; a configured one with its local trusted_key_file.
   */
-  auto load= [](const Marina_repository &repo, std::vector<Repo_entry> *parsed,
-                std::vector<Repo_federation_member> *members,
-                std::string *error) {
+  auto load= [&proofs](const Marina_repository &repo,
+                       std::vector<Repo_entry> *parsed,
+                       std::vector<Repo_federation_member> *members,
+                       std::string *error) {
     std::string body, signature, public_key= repo.public_key;
     if (!(!public_key.empty() ||
           read_trusted_key(&public_key, error, repo.key.c_str())) ||
@@ -755,6 +765,7 @@ static bool refresh_repositories(const std::vector<Marina_repository> &repos,
         !marina_verify_minisign(body, signature, public_key, error) ||
         !parse_catalog(body, parsed, error, members))
       return false;
+    proofs[repo.name]= std::make_pair(body, signature);
     /* A federated catalog ("parent/name") has its key as "comment\nkey\n". */
     if (repo.name.find('/') != std::string::npos)
     {
@@ -775,7 +786,12 @@ static bool refresh_repositories(const std::vector<Marina_repository> &repos,
   // Readers see one snapshot; a failed refresh leaves the previous entries
   // intact.
   std::lock_guard<std::mutex> guard(repo_lock);
+  // A federated catalog that kept its previous builds keeps their proof too.
+  for (const Repo_entry &entry : combined)
+    if (!proofs.count(entry.catalog) && catalog_proofs.count(entry.catalog))
+      proofs[entry.catalog]= catalog_proofs[entry.catalog];
   entries.swap(combined);
+  catalog_proofs.swap(proofs);
   trusted_keys.swap(keys);
   error->clear();
   for (const std::string &failure : failures)
@@ -1019,47 +1035,54 @@ static bool decrypt_download(const Repo_entry &e, std::string *data,
   return true;
 }
 
-static bool write_plugin(const Repo_entry &e, const std::string &data,
-                         std::string *error)
+/*
+  Asks marina_tool (see marina_tool.h) to write the library `payload` of `e`:
+  action "install" or "update". The request carries every catalog from the
+  configured one down to e's, so the tool can verify the build itself.
+*/
+static bool tool_write(const char *action, const Repo_entry &e,
+                       const std::string &payload, std::string *error)
 {
-  std::string final_path= std::string(opt_plugin_dir) + FN_LIBCHAR + e.soname;
-  std::string temp_path= final_path + ".marina.tmp";
-  int fd=
-      open(temp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0755);
-  if (fd < 0)
+  Marina_tool_build build;
+  build.soname= e.soname;
+  build.metadata_suffix= ".marina.meta";
+  build.catalog= e.catalog;
+  build.name= e.name;
+  build.version= e.version;
+  build.sha256= e.sha256;
+  build.defaults_file= my_defaults_file ? my_defaults_file : "";
+  build.defaults_extra_file=
+      my_defaults_extra_file ? my_defaults_extra_file : "";
   {
-    *error=
-        "Cannot create temporary plugin file: " + std::string(strerror(errno));
-    return false;
-  }
-  size_t done= 0;
-  bool ok= true;
-  while (done < data.size())
-  {
-    ssize_t n= write(fd, data.data() + done, data.size() - done);
-    if (n <= 0)
+    std::lock_guard<std::mutex> guard(repo_lock);
+    for (size_t slash= 0; slash != std::string::npos;)
     {
-      ok= false;
-      break;
+      slash= e.catalog.find('/', slash + 1);
+      auto proof= catalog_proofs.find(e.catalog.substr(0, slash));
+      if (proof == catalog_proofs.end())
+      {
+        *error= "Catalog '" + e.catalog.substr(0, slash) +
+                "' is not loaded: refresh the catalogs and try again";
+        return false;
+      }
+      build.chain.push_back(proof->second);
     }
-    done+= (size_t) n;
   }
-  if (ok && fsync(fd))
-    ok= false;
-  if (close(fd))
-    ok= false;
-  /* link(2) publishes atomically and, unlike rename(2), never overwrites an
-     administrator-managed plugin that appeared after our initial checks. */
-  if (!ok || link(temp_path.c_str(), final_path.c_str()))
-  {
-    int saved_errno= errno;
-    unlink(temp_path.c_str());
-    *error=
-        "Cannot install plugin file: " + std::string(strerror(saved_errno));
-    return false;
-  }
-  unlink(temp_path.c_str());
-  return true;
+  std::string ignored;
+  return marina_tool_run(opt_plugin_dir,
+                         marina_tool_write_request(action, build, payload),
+                         &ignored, error);
+}
+
+/* marina_tool's "restore", "commit", and "uninstall" actions. */
+static bool tool_file_action(const char *action, const std::string &soname,
+                             std::string *error)
+{
+  std::string ignored;
+  return marina_tool_run(
+      opt_plugin_dir,
+      marina_tool_file_request(action, soname, ".marina.meta"), &ignored,
+      error);
 }
 
 static bool sql_soname(const char *command, const std::string &soname,
@@ -1264,50 +1287,6 @@ static bool installed_build(const Repo_entry &e)
   std::string version, sha256, catalog;
   return read_installed_version(e.soname, &version, &sha256, &catalog) &&
          version == e.version && sha256 == e.sha256 && catalog == e.catalog;
-}
-
-static bool write_installed_metadata(const Repo_entry &entry,
-                                     std::string *error)
-{
-  std::string final_path= metadata_path(entry.soname);
-  std::string temp_path= final_path + ".tmp";
-  // Metadata stores the installed version, signed asset checksum, and
-  // publisher.
-  std::string content=
-      entry.version + "\n" + entry.sha256 + "\n" + entry.catalog + "\n";
-  int fd=
-      open(temp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
-  if (fd < 0)
-  {
-    *error= "Cannot create installed-version metadata: " +
-            std::string(strerror(errno));
-    return false;
-  }
-  size_t done= 0;
-  bool ok= true;
-  while (done < content.size())
-  {
-    ssize_t written= write(fd, content.data() + done, content.size() - done);
-    if (written <= 0)
-    {
-      ok= false;
-      break;
-    }
-    done+= (size_t) written;
-  }
-  if (ok && fsync(fd))
-    ok= false;
-  if (close(fd))
-    ok= false;
-  if (!ok || rename(temp_path.c_str(), final_path.c_str()))
-  {
-    int saved_errno= errno;
-    unlink(temp_path.c_str());
-    *error= "Cannot publish installed-version metadata: " +
-            std::string(strerror(saved_errno));
-    return false;
-  }
-  return true;
 }
 
 struct Loaded_version_context
@@ -1532,15 +1511,9 @@ static bool install(const std::string &name, std::string *error,
   if (!decrypt_download(selected, &data, error))
     return false;
   std::string payload;
-  if (!plugin_payload(selected, data, &payload, error))
+  if (!plugin_payload(selected, data, &payload, error) ||
+      !tool_write("install", selected, payload, error))
     return false;
-  if (!write_plugin(selected, payload, error))
-    return false;
-  if (!write_installed_metadata(selected, error))
-  {
-    unlink(path.c_str());
-    return false;
-  }
   if (!sql_soname("INSTALL", selected.soname, error))
     return false;
   *notice= "Installed and loaded " + selected.name + " " + selected.version;
@@ -1616,21 +1589,18 @@ static bool uninstall(const std::string &name, std::string *error,
     return false;
   }
   std::string ignored_version;
+  if (!read_installed_version(selected.soname, &ignored_version))
+  {
+    *error= selected.soname + " was not installed by Marina: unload it with "
+                              "UNINSTALL SONAME and remove it manually";
+    return false;
+  }
   if (loaded_version(selected.soname, &ignored_version) &&
       !sql_soname("UNINSTALL", selected.soname, error))
     return false;
-  std::string path= std::string(opt_plugin_dir) + FN_LIBCHAR + selected.soname;
-  if (unlink(path.c_str()))
+  if (!tool_file_action("uninstall", selected.soname, error))
   {
-    *error= "Plugin unloaded but its file could not be removed: " +
-            std::string(strerror(errno));
-    return false;
-  }
-  if (unlink(metadata_path(selected.soname).c_str()) && errno != ENOENT)
-  {
-    *error= "Plugin removed but installed-version metadata could not be "
-            "removed: " +
-            std::string(strerror(errno));
+    *error= "Plugin unloaded but not removed: " + *error;
     return false;
   }
   *notice= "Removed " + selected.name + " (" + selected.soname + ")";
@@ -1686,10 +1656,13 @@ static bool update(const std::string &name, std::string *error,
   std::string installed_version, installed_sha256;
   std::string runtime_version;
   bool was_loaded= loaded_version(selected.soname, &runtime_version);
-  read_installed_version(selected.soname, &installed_version,
-                         &installed_sha256);
-  if (installed_version.empty())
-    installed_version= runtime_version;
+  if (!read_installed_version(selected.soname, &installed_version,
+                              &installed_sha256))
+  {
+    *error= selected.soname + " was not installed by Marina, which only "
+                              "updates the plugins it installed";
+    return false;
+  }
   if (installed_version == selected.version &&
       installed_sha256 == selected.sha256)
   {
@@ -1720,44 +1693,35 @@ static bool update(const std::string &name, std::string *error,
   }
   if (was_loaded && !sql_soname("UNINSTALL", selected.soname, error))
     return false;
-  if (rename(final_path.c_str(), backup_path.c_str()))
-  {
-    std::string ignored;
-    if (was_loaded)
-      sql_soname("INSTALL", selected.soname, &ignored);
-    *error= "Plugin unloaded but its file could not be backed up: " +
-            std::string(strerror(errno));
-    return false;
-  }
-
+  /* The tool keeps the current library as a backup until commit. */
   std::string install_error;
-  bool updated=
-      write_plugin(selected, payload, &install_error) &&
-      (!was_loaded || sql_soname("INSTALL", selected.soname, &install_error));
-  if (!updated)
+  if (!tool_write("update", selected, payload, &install_error))
   {
-    unlink(final_path.c_str());
-    bool restored= rename(backup_path.c_str(), final_path.c_str()) == 0;
     std::string reload_error;
     bool reloaded=
-        restored &&
-        (!was_loaded || sql_soname("INSTALL", selected.soname, &reload_error));
-    *error= "Update failed: " + install_error;
-    *error+= reloaded ? ". Previous version restored and loaded"
+        !was_loaded || sql_soname("INSTALL", selected.soname, &reload_error);
+    *error= "Update failed: " + install_error +
+            (reloaded ? std::string(". The previous version is unchanged")
+                      : ". WARNING: the previous version could not be "
+                        "loaded again: " +
+                            reload_error);
+    return false;
+  }
+  if (was_loaded && !sql_soname("INSTALL", selected.soname, &install_error))
+  {
+    std::string reload_error;
+    bool reloaded= tool_file_action("restore", selected.soname, &reload_error) &&
+                   sql_soname("INSTALL", selected.soname, &reload_error);
+    *error= "Update failed: " + install_error +
+            (reloaded ? std::string(". Previous version restored and loaded")
                       : ". WARNING: previous version could not be restored "
                         "and loaded: " +
-                            reload_error;
+                            reload_error);
     return false;
   }
-  if (!write_installed_metadata(selected, error))
+  if (!tool_file_action("commit", selected.soname, error))
   {
-    unlink(metadata_path(selected.soname).c_str());
-    return false;
-  }
-  if (unlink(backup_path.c_str()))
-  {
-    *error= "Plugin updated, but backup file could not be removed: " +
-            std::string(strerror(errno));
+    *error= "Plugin updated, but its backup could not be removed: " + *error;
     return false;
   }
   *notice= "Updated " + selected.name + " to " + selected.version;
@@ -1832,7 +1796,7 @@ static const char *catalog_conflict_names[]= {"ERROR", "NEWEST", "FIRST",
                                               NullS};
 static TYPELIB catalog_conflict_typelib= {
     array_elements(catalog_conflict_names) - 1, "", catalog_conflict_names,
-    NULL};
+    NULL, NULL};
 static MYSQL_SYSVAR_ENUM(
     catalog_conflict, catalog_conflict, PLUGIN_VAR_RQCMDARG,
     "Plugin found in several catalogs without a catalog argument: ERROR "
@@ -1843,7 +1807,7 @@ static const char *federated_trust_names[]= {"LOCAL_KEYS", "ALL", "NONE",
                                              NullS};
 static TYPELIB federated_trust_typelib= {
     array_elements(federated_trust_names) - 1, "", federated_trust_names,
-    NULL};
+    NULL, NULL};
 /* Only SUPER may change how far federated catalogs are trusted. */
 static int check_federated_trust(MYSQL_THD opaque_thd, st_mysql_sys_var *,
                                  void *save, st_mysql_value *value)

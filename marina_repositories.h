@@ -18,6 +18,7 @@
 #include <cctype>
 #include <cstring>
 #include <cstdlib>
+#include <unistd.h>
 
 struct Marina_repository
 {
@@ -212,10 +213,20 @@ static void repo_load_federation(
   }
 }
 
+// Whether a file can only have been written by root, or by the user this
+// process runs as: owned by either, and not group- or world-writable.
+static inline bool repo_trusted_file(const struct stat &st)
+{
+  return (st.st_uid == 0 || st.st_uid == geteuid()) &&
+         !(st.st_mode & (S_IWGRP | S_IWOTH));
+}
+
+// With trusted_only, option files that are not repo_trusted_file() are
+// skipped too (marina_tool, which must not take the server's word for them).
 static bool repo_read_cnf(const std::string &path,
                           std::map<std::string, Marina_repository> *repos,
                           std::string *error, unsigned depth= 0,
-                          bool optional= false)
+                          bool optional= false, bool trusted_only= false)
 {
   if (depth > 10)
   {
@@ -231,7 +242,7 @@ static bool repo_read_cnf(const std::string &path,
     return false;
   }
   // Match MariaDB's refusal to read world-writable option files.
-  if (st.st_mode & S_IWOTH)
+  if ((st.st_mode & S_IWOTH) || (trusted_only && !repo_trusted_file(st)))
     return true;
   std::ifstream file(path);
   if (!file)
@@ -254,7 +265,8 @@ static bool repo_read_cnf(const std::string &path,
           space == std::string::npos ? "" : repo_trim(line.substr(space));
       if (directive == "include")
       {
-        if (!repo_read_cnf(target, repos, error, depth + 1))
+        if (!repo_read_cnf(target, repos, error, depth + 1, false,
+                           trusted_only))
           return false;
       }
       else if (directive == "includedir")
@@ -277,7 +289,8 @@ static bool repo_read_cnf(const std::string &path,
         closedir(dir);
         std::sort(paths.begin(), paths.end());
         for (const std::string &child : paths)
-          if (!repo_read_cnf(child, repos, error, depth + 1))
+          if (!repo_read_cnf(child, repos, error, depth + 1, false,
+                             trusted_only))
             return false;
       }
       continue;

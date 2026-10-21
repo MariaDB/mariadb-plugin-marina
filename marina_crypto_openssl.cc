@@ -74,4 +74,28 @@ static bool blake2b_digest(const std::string &message,
          digest_len == 64;
 }
 
+
+static std::string marina_hex(const unsigned char *digest, size_t length)
+{
+  static const char hex[]= "0123456789abcdef";
+  std::string result(length * 2, '0');
+  for (size_t i= 0; i < length; ++i)
+  {
+    result[i * 2]= hex[digest[i] >> 4];
+    result[i * 2 + 1]= hex[digest[i] & 15];
+  }
+  return result;
+}
+
+std::string marina_sha256_hex(const std::string &data)
+{
+  unsigned char digest[32];
+  unsigned int digest_len= 0;
+  if (EVP_Digest(data.data(), data.size(), digest, &digest_len, EVP_sha256(),
+                 NULL) != 1 ||
+      digest_len != sizeof(digest))
+    return std::string();
+  return marina_hex(digest, sizeof(digest));
+}
+
 #include "marina_crypto_minisign.inc"

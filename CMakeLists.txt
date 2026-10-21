@@ -90,6 +90,15 @@ ELSE()
   SET(MARINA_CRYPTO_LIBRARY OpenSSL::Crypto)
 ENDIF()
 
+INCLUDE(CheckSymbolExists)
+SET(CMAKE_REQUIRED_DEFINITIONS -D_GNU_SOURCE)
+CHECK_SYMBOL_EXISTS(posix_spawn_file_actions_addclosefrom_np spawn.h
+  HAVE_POSIX_SPAWN_FILE_ACTIONS_ADDCLOSEFROM_NP)
+UNSET(CMAKE_REQUIRED_DEFINITIONS)
+IF(HAVE_POSIX_SPAWN_FILE_ACTIONS_ADDCLOSEFROM_NP)
+  ADD_DEFINITIONS(-DHAVE_POSIX_SPAWN_FILE_ACTIONS_ADDCLOSEFROM_NP)
+ENDIF()
+
 SET(MARINA_PLUGIN_SOURCES marina.cc ${MARINA_CRYPTO_SOURCES})
 SET(MARINA_PLUGIN_LIBRARIES
   CURL::libcurl LibArchive::LibArchive ${MARINA_CRYPTO_LIBRARY})
@@ -129,6 +138,43 @@ ELSE()
   MESSAGE(FATAL_ERROR
     "Cannot build marina: neither MARIADB_ADD_PLUGIN nor "
     "MYSQL_ADD_PLUGIN is available.")
+ENDIF()
+
+# marina_tool writes into the plugin directory for the plugin, which cannot:
+# installed set-user-ID root in <plugin_dir>/marina_tool_dir, a directory
+# only the server's user may enter, like auth_pam_tool. See the README.
+# marina_agent builds the same tool (its tool/ directory) when this plugin
+# is not part of the build.
+IF(TARGET marina AND NOT TARGET marina_tool)
+  ADD_EXECUTABLE(marina_tool marina_tool.cc ${MARINA_CRYPTO_SOURCES})
+  TARGET_LINK_LIBRARIES(marina_tool ${MARINA_CRYPTO_LIBRARY})
+  TARGET_COMPILE_DEFINITIONS(marina_tool PRIVATE _GNU_SOURCE)
+  IF(DEFAULT_SYSCONFDIR)
+    TARGET_COMPILE_DEFINITIONS(marina_tool PRIVATE
+      DEFAULT_SYSCONFDIR="${DEFAULT_SYSCONFDIR}")
+  ENDIF()
+  IF(CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$")
+    # marina_repositories.h is shared with the plugins; the tool uses part of it.
+    TARGET_COMPILE_OPTIONS(marina_tool PRIVATE -Wno-unused-function)
+  ENDIF()
+  IF(INSTALL_PLUGINDIR)
+    INSTALL(TARGETS marina_tool
+      DESTINATION ${INSTALL_PLUGINDIR}/marina_tool_dir COMPONENT Server)
+    IF(CMAKE_VERSION VERSION_LESS 3.10.0)
+      SET(marina_user mysql)
+    ELSE()
+      SET(marina_user "%{mysqld_user}")
+    ENDIF()
+    SET(CPACK_RPM_server_USER_FILELIST ${CPACK_RPM_server_USER_FILELIST}
+        "%attr(700,${marina_user},-) ${INSTALL_PLUGINDIRABS}/marina_tool_dir"
+        "%attr(4755,root,-) ${INSTALL_PLUGINDIRABS}/marina_tool_dir/marina_tool")
+    SET(CPACK_RPM_server_USER_FILELIST ${CPACK_RPM_server_USER_FILELIST}
+        PARENT_SCOPE)
+  ENDIF()
+ENDIF()
+
+IF(TARGET marina AND TARGET marina_tool)
+  ADD_DEPENDENCIES(marina marina_tool)
 ENDIF()
 
 # Server builds may use RelWithDebInfo. Override inherited debug flags for this
