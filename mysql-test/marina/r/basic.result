@@ -63,18 +63,20 @@ SELECT @@GLOBAL.marina_catalog_conflict;
 @@GLOBAL.marina_catalog_conflict
 NEWEST
 # Federated trust policy is dynamic; the key directory is not
-SET GLOBAL marina_federated_trust='all';
-SELECT @@GLOBAL.marina_federated_trust;
-@@GLOBAL.marina_federated_trust
-ALL
-SET GLOBAL marina_federated_trust=2;
+SET GLOBAL marina_federated_trust='none';
 SELECT @@GLOBAL.marina_federated_trust;
 @@GLOBAL.marina_federated_trust
 NONE
+SET GLOBAL marina_federated_trust=0;
+SELECT @@GLOBAL.marina_federated_trust;
+@@GLOBAL.marina_federated_trust
+LOCAL_KEYS
 SET GLOBAL marina_federated_trust='SOME';
 ERROR 42000: Variable 'marina_federated_trust' can't be set to the value of 'SOME'
-SET GLOBAL marina_federated_trust=3;
-ERROR 42000: Variable 'marina_federated_trust' can't be set to the value of '3'
+SET GLOBAL marina_federated_trust='ALL';
+ERROR 42000: Variable 'marina_federated_trust' can't be set to the value of 'ALL'
+SET GLOBAL marina_federated_trust=2;
+ERROR 42000: Variable 'marina_federated_trust' can't be set to the value of '2'
 SET GLOBAL marina_federated_trust=DEFAULT;
 SELECT @@GLOBAL.marina_federated_trust;
 @@GLOBAL.marina_federated_trust
@@ -83,7 +85,7 @@ SET GLOBAL marina_trusted_keys_dir='/tmp';
 ERROR HY000: Variable 'marina_trusted_keys_dir' is a read only variable
 CREATE USER marina_user@localhost;
 connect  unprivileged, localhost, marina_user,,;
-SET GLOBAL marina_federated_trust='ALL';
+SET GLOBAL marina_federated_trust='NONE';
 Got one of the listed errors
 connection default;
 disconnect unprivileged;

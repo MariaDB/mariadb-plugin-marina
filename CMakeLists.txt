@@ -99,9 +99,25 @@ IF(HAVE_POSIX_SPAWN_FILE_ACTIONS_ADDCLOSEFROM_NP)
   ADD_DEFINITIONS(-DHAVE_POSIX_SPAWN_FILE_ACTIONS_ADDCLOSEFROM_NP)
 ENDIF()
 
+# The MariaDB catalog key, built into the plugin and marina_tool (see
+# repo_builtin_key() in marina_repositories.h): a Minisign public key file.
+# Without it, every [marina:NAME] section names its trusted_key_file.
+SET(MARINA_BUILTIN_KEY_FILE "" CACHE FILEPATH
+  "Minisign public key built into Marina as the MariaDB catalog key")
+IF(MARINA_BUILTIN_KEY_FILE)
+  FILE(STRINGS "${MARINA_BUILTIN_KEY_FILE}" marina_builtin_key
+    REGEX "^RW[A-Za-z0-9+/]+$")
+  STRING(LENGTH "${marina_builtin_key}" marina_builtin_key_length)
+  IF(NOT marina_builtin_key_length EQUAL 56)
+    MESSAGE(FATAL_ERROR
+      "${MARINA_BUILTIN_KEY_FILE} is not a Minisign public key")
+  ENDIF()
+  ADD_DEFINITIONS("-DMARINA_BUILTIN_KEY=\"${marina_builtin_key}\"")
+ENDIF()
+
 SET(MARINA_PLUGIN_SOURCES marina.cc ${MARINA_CRYPTO_SOURCES})
 SET(MARINA_PLUGIN_LIBRARIES
-  CURL::libcurl LibArchive::LibArchive ${MARINA_CRYPTO_LIBRARY})
+  CURL::libcurl ${MARINA_CRYPTO_LIBRARY})
 
 # Prefer Foundry; QUIET lets older servers use MYSQL_ADD_PLUGIN.
 FIND_PACKAGE(mariadb-plugin QUIET)
@@ -147,12 +163,10 @@ ENDIF()
 # is not part of the build.
 IF(TARGET marina AND NOT TARGET marina_tool)
   ADD_EXECUTABLE(marina_tool marina_tool.cc ${MARINA_CRYPTO_SOURCES})
-  TARGET_LINK_LIBRARIES(marina_tool ${MARINA_CRYPTO_LIBRARY})
-  TARGET_COMPILE_DEFINITIONS(marina_tool PRIVATE _GNU_SOURCE)
-  IF(DEFAULT_SYSCONFDIR)
-    TARGET_COMPILE_DEFINITIONS(marina_tool PRIVATE
-      DEFAULT_SYSCONFDIR="${DEFAULT_SYSCONFDIR}")
-  ENDIF()
+  TARGET_LINK_LIBRARIES(marina_tool LibArchive::LibArchive
+    ${MARINA_CRYPTO_LIBRARY})
+  TARGET_COMPILE_DEFINITIONS(marina_tool PRIVATE _GNU_SOURCE
+    MARINA_TOOL_FLAVOR="mariadb")
   IF(CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$")
     # marina_repositories.h is shared with the plugins; the tool uses part of it.
     TARGET_COMPILE_OPTIONS(marina_tool PRIVATE -Wno-unused-function)

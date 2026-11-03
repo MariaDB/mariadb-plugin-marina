@@ -21,8 +21,6 @@
 #include "marina_tool.h"
 
 #include <curl/curl.h>
-#include <archive.h>
-#include <archive_entry.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -86,6 +84,11 @@ struct Repo_entry
     empty for a configured catalog.
   */
   std::string signer_key;
+  /*
+    The build's statement and its Minisign signature, made with the catalog's
+    key, which marina_tool verifies (see marina_tool.h).
+  */
+  std::string build_signature;
 };
 
 static std::mutex repo_lock;
@@ -93,7 +96,8 @@ static std::mutex operation_lock;
 static std::vector<Repo_entry> entries;
 /*
   The verified body and Minisign signature of every loaded catalog, by
-  catalog name: marina_tool verifies them again before writing a build.
+  catalog name: marina_tool follows them to a federated catalog whose key is
+  not installed (see tool_write()).
 */
 typedef std::map<std::string, std::pair<std::string, std::string>>
     Catalog_proofs;
@@ -117,14 +121,20 @@ static ulong repo_connect_timeout= 10;
 static ulong repo_transfer_timeout= 120;
 static ulong catalog_conflict= REPO_CONFLICT_NEWEST;
 /*
-  How federated catalogs' trust labels are read: LOCAL_KEYS keeps them when
-  the catalog's key is in trusted_keys_dir, ALL always, NONE never. The key
-  lines found in the directory at the last refresh are in trusted_keys.
+  How federated catalogs' trust labels are read: LOCAL_KEYS keeps them as far
+  as the local trust of the catalog's key in trusted_keys_dir goes, NONE
+  never. The key lines found in the directory at the last refresh, with their
+  key file and local trust (see repo_effective_trust()), are in trusted_keys;
+  the key file of each configured catalog (MARINA_TOOL_BUILTIN_KEY for the
+  built-in key) is in catalog_keys, and its local trust in catalog_trust.
 */
-enum Trust_policy { TRUST_LOCAL_KEYS, TRUST_ALL, TRUST_NONE };
+enum Trust_policy { TRUST_LOCAL_KEYS, TRUST_NONE };
 static ulong federated_trust= TRUST_LOCAL_KEYS;
 static char *trusted_keys_dir;
-static std::set<std::string> trusted_keys;
+typedef std::map<std::string, std::pair<std::string, int>> Trusted_keys;
+static Trusted_keys trusted_keys;
+static std::map<std::string, std::string> catalog_keys;
+static std::map<std::string, int> catalog_trust;
 /* License keys of encrypted builds: one "<key_id>.key" file each. */
 static char *license_dir;
 
@@ -155,17 +165,12 @@ static size_t curl_write(char *ptr, size_t size, size_t nmemb, void *opaque)
   return n;
 }
 
-static bool https_url(const std::string &url)
-{
-  return url.size() > 8 && url.compare(0, 8, "https://") == 0;
-}
-
 static bool fetch(const std::string &url, size_t limit, std::string *out,
                   std::string *error)
 {
-  if (!https_url(url))
+  if (!repo_url_valid(url))
   {
-    *error= "Only https:// URLs are allowed";
+    *error= "Only http:// and https:// URLs are allowed";
     return false;
   }
   CURL *curl= curl_easy_init();
@@ -180,11 +185,12 @@ static bool fetch(const std::string &url, size_t limit, std::string *out,
   curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
   curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
 #if LIBCURL_VERSION_NUM >= 0x075500 /* 7.85.0: CURLOPT_PROTOCOLS_STR */
-  curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "https");
-  curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "https");
+  curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
+  curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
 #else
-  curl_easy_setopt(curl, CURLOPT_PROTOCOLS, CURLPROTO_HTTPS);
-  curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTPS);
+  curl_easy_setopt(curl, CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
+  curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS,
+                   CURLPROTO_HTTP | CURLPROTO_HTTPS);
 #endif
   curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, (long) repo_connect_timeout);
   curl_easy_setopt(curl, CURLOPT_TIMEOUT, (long) repo_transfer_timeout);
@@ -389,7 +395,7 @@ static bool parse_federation(const std::string &json,
         *error= "Duplicate federated catalog: " + member.name;
         return false;
       }
-    if (!repo_name_valid(member.name) || !https_url(member.url) ||
+    if (!repo_name_valid(member.name) || !repo_url_valid(member.url) ||
         !repo_federation_key_valid(member.key))
     {
       *error= "Invalid federated catalog in the federation list";
@@ -486,7 +492,9 @@ static bool parse_catalog(const std::string &json,
                            error) ||
         !json_string_field(obj, len, "key_id", &e.key_id, false, error) ||
         !json_string_field(obj, len, "plain_sha256", &e.plain_sha256, false,
-                           error))
+                           error) ||
+        !json_string_field(obj, len, "build_signature", &e.build_signature,
+                           false, error))
       return false;
     /* An unknown cipher is reported when the build is installed. */
     if (!e.encryption.empty() &&
@@ -513,7 +521,7 @@ static bool parse_catalog(const std::string &json,
     if (!e.source_revision.empty() && !valid_revision(e.source_revision))
       e.source_revision.clear();
     if (!safe_name(e.name) || !safe_soname(e.soname) ||
-        !https_url(e.repository) || !https_url(e.download_url) ||
+        !repo_url_valid(e.repository) || !repo_url_valid(e.download_url) ||
         !valid_sha256(e.sha256) ||
         (!e.archive_type.empty() && e.archive_type != "tar.gz") ||
         ((e.archive_type == "tar.gz") != !e.archive_member.empty()))
@@ -525,113 +533,6 @@ static bool parse_catalog(const std::string &json,
     std::transform(e.sha256.begin(), e.sha256.end(), e.sha256.begin(),
                    ::tolower);
     parsed->push_back(e);
-  }
-  return true;
-}
-
-static bool safe_archive_member(const std::string &path)
-{
-  if (path.empty() || path.size() > 1024 || path[0] == '/')
-    return false;
-  size_t start= 0;
-  while (start <= path.size())
-  {
-    size_t end= path.find('/', start);
-    std::string component= path.substr(start, end - start);
-    if (component.empty() || component == "." || component == "..")
-      return false;
-    if (end == std::string::npos)
-      break;
-    start= end + 1;
-  }
-  return true;
-}
-
-static bool plugin_payload(const Repo_entry &entry, const std::string &asset,
-                           std::string *payload, std::string *error)
-{
-  if (entry.archive_type.empty())
-  {
-    *payload= asset;
-    return true;
-  }
-  if (entry.archive_type != "tar.gz" ||
-      !safe_archive_member(entry.archive_member))
-  {
-    *error= "Invalid archive type or member path";
-    return false;
-  }
-
-  struct archive *reader= archive_read_new();
-  archive_read_support_filter_gzip(reader);
-  archive_read_support_format_tar(reader);
-  if (archive_read_open_memory(reader, asset.data(), asset.size()) !=
-      ARCHIVE_OK)
-  {
-    *error= std::string("Cannot open tar.gz asset: ") +
-            archive_error_string(reader);
-    archive_read_free(reader);
-    return false;
-  }
-
-  bool found= false, failed= false;
-  struct archive_entry *item;
-  int archive_rc;
-  while ((archive_rc= archive_read_next_header(reader, &item)) == ARCHIVE_OK)
-  {
-    const char *pathname= archive_entry_pathname(item);
-    if (!pathname || entry.archive_member != pathname)
-    {
-      archive_read_data_skip(reader);
-      continue;
-    }
-    if (found || archive_entry_filetype(item) != AE_IFREG ||
-        archive_entry_symlink(item) || archive_entry_hardlink(item))
-    {
-      *error= "Archive member is duplicated, linked, or not a regular file";
-      failed= true;
-      break;
-    }
-    found= true;
-    char buffer[8 * 1024];
-    for (;;)
-    {
-      la_ssize_t n= archive_read_data(reader, buffer, sizeof(buffer));
-      if (n == 0)
-        break;
-      if (n < 0 ||
-          (size_t) n > MAX_PLUGIN_BYTES - std::min((size_t) MAX_PLUGIN_BYTES,
-                                                   payload->size()))
-      {
-        *error= n < 0 ? std::string("Cannot extract plugin: ") +
-                            archive_error_string(reader)
-                      : "Extracted plugin exceeds safety limit";
-        failed= true;
-        break;
-      }
-      payload->append(buffer, (size_t) n);
-    }
-    if (failed)
-      break;
-  }
-  if (!failed && archive_rc != ARCHIVE_EOF)
-  {
-    *error= std::string("Invalid or truncated archive: ") +
-            archive_error_string(reader);
-    failed= true;
-  }
-  archive_read_free(reader);
-  if (failed)
-    return false;
-  if (!found)
-  {
-    *error= "Declared archive_member was not found";
-    return false;
-  }
-  if (payload->empty())
-  {
-    *error= "Extracted plugin is empty";
-    return false;
   }
   return true;
 }
@@ -682,11 +583,12 @@ static bool configured_repositories(std::vector<Marina_repository> *out,
     const Marina_repository &repo= pair.second;
     if (!repo.enabled)
       continue;
-    if (!https_url(repo.url) || repo.key.empty() || repo.key[0] != '/')
+    if (!repo_url_valid(repo.url) ||
+        (repo.key.empty() ? repo_builtin_key().empty() : repo.key[0] != '/'))
     {
-      *error=
-          "Repository '" + repo.name +
-          "' requires an HTTPS catalog_url and an absolute trusted_key_file";
+      *error= "Repository '" + repo.name +
+              "' requires an http:// or https:// catalog_url and an absolute "
+              "trusted_key_file";
       return false;
     }
     out->push_back(repo);
@@ -700,13 +602,44 @@ static bool configured_repositories(std::vector<Marina_repository> *out,
 }
 
 /*
-  The key lines of the Minisign public keys (*.pub) in trusted_keys_dir. A
-  missing directory means none; a key file that is unreadable, or not
-  root-owned like trusted_key_file, is skipped with a warning.
+  The local trust of the key file `path`: from its .trust file (see
+  repo_trust_file()), root-owned like the key, or verified without one.
 */
-static std::set<std::string> read_trusted_keys(std::vector<std::string> *warnings)
+static bool key_file_trust(const std::string &path, int *rank,
+                           std::string *error)
 {
-  std::set<std::string> keys;
+  const std::string trust_path= repo_trust_file(path);
+  struct stat st;
+  if (lstat(trust_path.c_str(), &st) && errno == ENOENT)
+  {
+    *rank= 2;
+    return true;
+  }
+  std::string text;
+  if (!read_trusted_key(&text, error, trust_path.c_str()))
+    return false;
+  if (!repo_parse_trust(text, rank))
+  {
+    *error= trust_path + " must contain verified, screened, or community";
+    return false;
+  }
+  return true;
+}
+
+/*
+  The key lines of the Minisign public keys (*.pub) in trusted_keys_dir, with
+  their key file and local trust, and the built-in key at verified. A missing
+  directory means none; a key file that is unreadable, or not root-owned like
+  trusted_key_file, is skipped with a warning, and so is a key whose .trust
+  file is.
+*/
+static Trusted_keys read_trusted_keys(std::vector<std::string> *warnings)
+{
+  Trusted_keys keys;
+  const std::string builtin= repo_builtin_key();
+  if (!builtin.empty())
+    keys[marina_text_lines(builtin).back()]=
+        std::make_pair(std::string(MARINA_TOOL_BUILTIN_KEY), 2);
   const std::string dir= trusted_keys_dir ? trusted_keys_dir : "";
   if (dir.empty())
     return keys;
@@ -730,14 +663,16 @@ static std::set<std::string> read_trusted_keys(std::vector<std::string> *warning
   for (const std::string &file : files)
   {
     std::string contents, error;
-    if (!read_trusted_key(&contents, &error, file.c_str()))
+    int rank;
+    if (!read_trusted_key(&contents, &error, file.c_str()) ||
+        !key_file_trust(file, &rank, &error))
     {
       warnings->push_back("Trusted key " + file + " skipped: " + error);
       continue;
     }
     for (const std::string &line : marina_text_lines(contents))
       if (repo_federation_key_valid(line))
-        keys.insert(line);
+        keys[line]= std::make_pair(file, rank);
   }
   return keys;
 }
@@ -750,13 +685,16 @@ static bool refresh_repositories(const std::vector<Marina_repository> &repos,
   Catalog_proofs proofs;
   /*
     A federated catalog is verified with the key its parent's signed catalog
-    lists; a configured one with its local trusted_key_file.
+    lists; a configured one with its local trusted_key_file, or the built-in
+    key without one.
   */
   auto load= [&proofs](const Marina_repository &repo,
                        std::vector<Repo_entry> *parsed,
                        std::vector<Repo_federation_member> *members,
                        std::string *error) {
     std::string body, signature, public_key= repo.public_key;
+    if (public_key.empty() && repo.key.empty())
+      public_key= repo_builtin_key();
     if (!(!public_key.empty() ||
           read_trusted_key(&public_key, error, repo.key.c_str())) ||
         !fetch(repo.url, MAX_CATALOG_BYTES, &body, error) ||
@@ -782,17 +720,41 @@ static bool refresh_repositories(const std::vector<Marina_repository> &repos,
   }
   if (!repo_load_entries(repos, &combined, load, error, &failures, &previous))
     return false;
-  std::set<std::string> keys= read_trusted_keys(&failures);
+  Trusted_keys keys= read_trusted_keys(&failures);
+  /* A configured catalog's key is trusted as its .trust file says. */
+  std::map<std::string, std::string> key_files;
+  std::map<std::string, int> levels;
+  for (const Marina_repository &repo : repos)
+  {
+    std::string trust_error;
+    key_files[repo.name]= repo.key.empty() ? MARINA_TOOL_BUILTIN_KEY : repo.key;
+    if (!repo.key.empty() &&
+        !key_file_trust(repo.key, &levels[repo.name], &trust_error))
+    {
+      failures.push_back("Catalog '" + repo.name + "' counts as community: " +
+                         trust_error);
+      levels[repo.name]= 0;
+    }
+    else if (repo.key.empty())
+      levels[repo.name]= 2;
+  }
   // Readers see one snapshot; a failed refresh leaves the previous entries
   // intact.
   std::lock_guard<std::mutex> guard(repo_lock);
-  // A federated catalog that kept its previous builds keeps their proof too.
+  // A catalog that kept its previous builds keeps their proof too.
   for (const Repo_entry &entry : combined)
-    if (!proofs.count(entry.catalog) && catalog_proofs.count(entry.catalog))
-      proofs[entry.catalog]= catalog_proofs[entry.catalog];
+    for (size_t slash= 0; slash != std::string::npos;)
+    {
+      slash= entry.catalog.find('/', slash + 1);
+      const std::string name= entry.catalog.substr(0, slash);
+      if (!proofs.count(name) && catalog_proofs.count(name))
+        proofs[name]= catalog_proofs[name];
+    }
   entries.swap(combined);
   catalog_proofs.swap(proofs);
   trusted_keys.swap(keys);
+  catalog_keys.swap(key_files);
+  catalog_trust.swap(levels);
   error->clear();
   for (const std::string &failure : failures)
   {
@@ -1036,53 +998,96 @@ static bool decrypt_download(const Repo_entry &e, std::string *data,
 }
 
 /*
-  Asks marina_tool (see marina_tool.h) to write the library `payload` of `e`:
-  action "install" or "update". The request carries every catalog from the
-  configured one down to e's, so the tool can verify the build itself.
+  For a federated catalog whose key is not installed: the configured
+  catalog's key and the catalogs from it down to e's parent, which
+  marina_tool follows when that key's .trust file says "federated community".
+  repo_lock must be held.
+*/
+static void follow_federation(const Repo_entry &e, Marina_tool_build *build)
+{
+  auto top= catalog_keys.find(e.catalog.substr(0, e.catalog.find('/')));
+  if (top == catalog_keys.end())
+    return;
+  for (size_t slash= e.catalog.find('/'); slash != std::string::npos;
+       slash= e.catalog.find('/', slash + 1))
+  {
+    auto proof= catalog_proofs.find(e.catalog.substr(0, slash));
+    if (proof == catalog_proofs.end())
+    {
+      build->via.clear();
+      return;
+    }
+    build->via.push_back(proof->second);
+  }
+  build->key= top->second;
+}
+
+/*
+  Asks marina_tool (see marina_tool.h) to install `payload`, the download of
+  `e`, decrypted when it was encrypted: action "install" or "update". The
+  tool verifies e's build_signature itself, with the key of e's catalog;
+  `warnings` gets what it reports beyond success.
 */
 static bool tool_write(const char *action, const Repo_entry &e,
-                       const std::string &payload, std::string *error)
+                       const std::string &payload, std::string *warnings,
+                       std::string *error)
 {
   Marina_tool_build build;
-  build.soname= e.soname;
-  build.metadata_suffix= ".marina.meta";
   build.catalog= e.catalog;
-  build.name= e.name;
-  build.version= e.version;
-  build.sha256= e.sha256;
-  build.defaults_file= my_defaults_file ? my_defaults_file : "";
-  build.defaults_extra_file=
-      my_defaults_extra_file ? my_defaults_extra_file : "";
+  build.signature= e.build_signature;
+  if (build.signature.empty())
+  {
+    *error= "Catalog '" + e.catalog + "' gives no build_signature for " +
+            e.name + " " + e.version +
+            ": its Marina Server must publish the catalog again";
+    return false;
+  }
   {
     std::lock_guard<std::mutex> guard(repo_lock);
-    for (size_t slash= 0; slash != std::string::npos;)
+    if (e.signer_key.empty())
     {
-      slash= e.catalog.find('/', slash + 1);
-      auto proof= catalog_proofs.find(e.catalog.substr(0, slash));
-      if (proof == catalog_proofs.end())
-      {
-        *error= "Catalog '" + e.catalog.substr(0, slash) +
-                "' is not loaded: refresh the catalogs and try again";
-        return false;
-      }
-      build.chain.push_back(proof->second);
+      auto key= catalog_keys.find(e.catalog);
+      if (key != catalog_keys.end())
+        build.key= key->second;
+    }
+    else
+    {
+      auto key= trusted_keys.find(e.signer_key);
+      if (key != trusted_keys.end())
+        build.key= key->second.first;
+      else
+        follow_federation(e, &build);
     }
   }
-  std::string ignored;
-  return marina_tool_run(opt_plugin_dir,
-                         marina_tool_write_request(action, build, payload),
-                         &ignored, error);
+  if (build.key.empty())
+  {
+    *error= "marina_tool installs only builds signed with a key installed "
+            "here: add the key of catalog '" +
+            e.catalog + "' to " +
+            (trusted_keys_dir && *trusted_keys_dir
+                 ? std::string(trusted_keys_dir)
+                 : std::string("marina_trusted_keys_dir"));
+    return false;
+  }
+  std::string message;
+  if (!marina_tool_write(opt_plugin_dir, action, build, payload, &message,
+                         error))
+    return false;
+  *warnings= marina_tool_warnings(message);
+  return true;
 }
 
 /* marina_tool's "restore", "commit", and "uninstall" actions. */
 static bool tool_file_action(const char *action, const std::string &soname,
-                             std::string *error)
+                             std::string *error, std::string *warnings= NULL)
 {
-  std::string ignored;
-  return marina_tool_run(
-      opt_plugin_dir,
-      marina_tool_file_request(action, soname, ".marina.meta"), &ignored,
-      error);
+  std::string message;
+  if (!marina_tool_file_action(opt_plugin_dir, action, soname, false,
+                               &message, error))
+    return false;
+  if (warnings)
+    *warnings= marina_tool_warnings(message);
+  return true;
 }
 
 static bool sql_soname(const char *command, const std::string &soname,
@@ -1105,24 +1110,33 @@ static bool sql_soname(const char *command, const std::string &soname,
 }
 
 /*
-  The trust of `e` under marina_federated_trust. A configured catalog's label
-  always stands: its key is configured locally. "commercial" always stands
-  too; it decides who may install (see catalog_entry()), not how far the
-  build is trusted. repo_lock must be held for trusted_keys.
+  The trust of `e` here: its label, as far as the local trust of the key that
+  signed its catalog goes (see repo_effective_trust()). That is the .trust
+  file of a configured catalog's trusted_key_file for its own builds
+  (verified without one); for a federated catalog's, the trust of its key in
+  trusted_keys_dir under marina_federated_trust, and community when the key
+  is not there. marina_tool works it out again, from the build's signature,
+  before writing a build. repo_lock must be held.
 */
 static std::string trust_of(const Repo_entry &e)
 {
-  if (e.signer_key.empty() || federated_trust == TRUST_ALL ||
-      e.trust == "commercial")
-    return e.trust;
-  if (federated_trust == TRUST_LOCAL_KEYS && trusted_keys.count(e.signer_key))
-    return e.trust;
-  return "community";
+  if (e.signer_key.empty())
+  {
+    auto level= catalog_trust.find(e.catalog.substr(0, e.catalog.find('/')));
+    return repo_effective_trust(e.trust,
+                                level == catalog_trust.end() ? 2
+                                                             : level->second);
+  }
+  auto key= trusted_keys.find(e.signer_key);
+  return repo_effective_trust(e.trust, federated_trust == TRUST_NONE ||
+                                               key == trusted_keys.end()
+                                           ? 0
+                                           : key->second.second);
 }
 
 static int trust_rank(const std::string &trust)
 {
-  return trust == "verified" ? 2 : trust == "screened" ? 1 : 0;
+  return repo_trust_rank(trust);
 }
 
 /*
@@ -1510,13 +1524,14 @@ static bool install(const std::string &name, std::string *error,
   }
   if (!decrypt_download(selected, &data, error))
     return false;
-  std::string payload;
-  if (!plugin_payload(selected, data, &payload, error) ||
-      !tool_write("install", selected, payload, error))
+  std::string warnings;
+  if (!tool_write("install", selected, data, &warnings, error))
     return false;
   if (!sql_soname("INSTALL", selected.soname, error))
     return false;
   *notice= "Installed and loaded " + selected.name + " " + selected.version;
+  if (!warnings.empty())
+    *notice+= ". " + warnings;
   if (!selected.dependencies.empty())
     *notice+= ". Dependencies: " + selected.dependencies;
   if (!selected.message.empty())
@@ -1598,12 +1613,15 @@ static bool uninstall(const std::string &name, std::string *error,
   if (loaded_version(selected.soname, &ignored_version) &&
       !sql_soname("UNINSTALL", selected.soname, error))
     return false;
-  if (!tool_file_action("uninstall", selected.soname, error))
+  std::string warnings;
+  if (!tool_file_action("uninstall", selected.soname, error, &warnings))
   {
     *error= "Plugin unloaded but not removed: " + *error;
     return false;
   }
   *notice= "Removed " + selected.name + " (" + selected.soname + ")";
+  if (!warnings.empty())
+    *notice+= ". " + warnings;
   return true;
 }
 
@@ -1682,9 +1700,6 @@ static bool update(const std::string &name, std::string *error,
   }
   if (!decrypt_download(selected, &data, error))
     return false;
-  std::string payload;
-  if (!plugin_payload(selected, data, &payload, error))
-    return false;
 
   if (!lstat(backup_path.c_str(), &st) || errno != ENOENT)
   {
@@ -1693,9 +1708,9 @@ static bool update(const std::string &name, std::string *error,
   }
   if (was_loaded && !sql_soname("UNINSTALL", selected.soname, error))
     return false;
-  /* The tool keeps the current library as a backup until commit. */
-  std::string install_error;
-  if (!tool_write("update", selected, payload, &install_error))
+  /* The tool keeps the current files as a backup until commit. */
+  std::string install_error, warnings;
+  if (!tool_write("update", selected, data, &warnings, &install_error))
   {
     std::string reload_error;
     bool reloaded=
@@ -1726,6 +1741,8 @@ static bool update(const std::string &name, std::string *error,
   }
   *notice= "Updated " + selected.name + " to " + selected.version;
   *notice+= was_loaded ? " and loaded it" : " (it remains unloaded)";
+  if (!warnings.empty())
+    *notice+= ". " + warnings;
   if (!selected.dependencies.empty())
     *notice+= ". Dependencies: " + selected.dependencies;
   if (!selected.message.empty())
@@ -1803,8 +1820,7 @@ static MYSQL_SYSVAR_ENUM(
     "requires one, NEWEST picks the highest version, FIRST picks the first "
     "configured catalog",
     NULL, NULL, REPO_CONFLICT_NEWEST, &catalog_conflict_typelib);
-static const char *federated_trust_names[]= {"LOCAL_KEYS", "ALL", "NONE",
-                                             NullS};
+static const char *federated_trust_names[]= {"LOCAL_KEYS", "NONE", NullS};
 static TYPELIB federated_trust_typelib= {
     array_elements(federated_trust_names) - 1, "", federated_trust_names,
     NULL, NULL};
@@ -1845,16 +1861,18 @@ static void update_federated_trust(MYSQL_THD, st_mysql_sys_var *, void *var,
 }
 static MYSQL_SYSVAR_ENUM(
     federated_trust, federated_trust, PLUGIN_VAR_RQCMDARG,
-    "Trust labels of federated catalogs: LOCAL_KEYS keeps them when the "
-    "catalog's key is in marina_trusted_keys_dir, ALL always, NONE never; "
-    "builds whose label is not kept count as community",
+    "Trust labels of federated catalogs: LOCAL_KEYS keeps them as far as "
+    "the local trust of the catalog's key in marina_trusted_keys_dir goes, "
+    "NONE never; builds whose label is not kept count as community",
     check_federated_trust, update_federated_trust, TRUST_LOCAL_KEYS,
     &federated_trust_typelib);
 static MYSQL_SYSVAR_STR(
     trusted_keys_dir, trusted_keys_dir,
     PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG,
-    "Directory of Minisign public keys (*.pub): a federated catalog whose key "
-    "is there keeps its trust labels under marina_federated_trust=LOCAL_KEYS",
+    "Directory of Minisign public keys (*.pub), each trusted as its .trust "
+    "file says (verified without one): a federated catalog whose key is "
+    "there keeps its trust labels that far under "
+    "marina_federated_trust=LOCAL_KEYS",
     NULL, NULL, "/etc/mariadb/marina/trusted.d");
 static MYSQL_SYSVAR_STR(
     license_dir, license_dir, PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG,

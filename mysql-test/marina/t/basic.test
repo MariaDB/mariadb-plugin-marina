@@ -20,14 +20,16 @@ SET GLOBAL marina_catalog_conflict=DEFAULT;
 SELECT @@GLOBAL.marina_catalog_conflict;
 
 --echo # Federated trust policy is dynamic; the key directory is not
-SET GLOBAL marina_federated_trust='all';
+SET GLOBAL marina_federated_trust='none';
 SELECT @@GLOBAL.marina_federated_trust;
-SET GLOBAL marina_federated_trust=2;
+SET GLOBAL marina_federated_trust=0;
 SELECT @@GLOBAL.marina_federated_trust;
 --error ER_WRONG_VALUE_FOR_VAR
 SET GLOBAL marina_federated_trust='SOME';
 --error ER_WRONG_VALUE_FOR_VAR
-SET GLOBAL marina_federated_trust=3;
+SET GLOBAL marina_federated_trust='ALL';
+--error ER_WRONG_VALUE_FOR_VAR
+SET GLOBAL marina_federated_trust=2;
 SET GLOBAL marina_federated_trust=DEFAULT;
 SELECT @@GLOBAL.marina_federated_trust;
 --error ER_INCORRECT_GLOBAL_LOCAL_VAR
@@ -35,7 +37,7 @@ SET GLOBAL marina_trusted_keys_dir='/tmp';
 CREATE USER marina_user@localhost;
 --connect (unprivileged, localhost, marina_user,,)
 --error ER_SPECIFIC_ACCESS_DENIED_ERROR,ER_WRONG_VALUE_FOR_VAR
-SET GLOBAL marina_federated_trust='ALL';
+SET GLOBAL marina_federated_trust='NONE';
 --connection default
 --disconnect unprivileged
 DROP USER marina_user@localhost;

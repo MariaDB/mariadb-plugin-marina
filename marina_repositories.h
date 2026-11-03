@@ -43,6 +43,98 @@ struct Marina_repository
   }
 };
 
+// Catalogs, their signatures, and builds are signed, so plain HTTP serves
+// them as well as HTTPS.
+static inline bool repo_url_valid(const std::string &url)
+{
+  return (url.size() > 7 && url.compare(0, 7, "http://") == 0) ||
+         (url.size() > 8 && url.compare(0, 8, "https://") == 0);
+}
+
+/*
+  Trust is decided locally. A catalog's label (verified, screened, community)
+  is its publisher's suggestion: it counts only up to the trust the local
+  administrator gives the key that signed the catalog, in the <name>.trust
+  file next to the key's <name>.pub (the trusted_key_file of a [marina:NAME]
+  section, or a key in the trusted keys directory). Without one, a key the
+  administrator installed counts as verified; a federated catalog whose key
+  is not installed counts as community. "commercial" is not a trust level: it
+  decides who may install a build, and stands as it is.
+*/
+static inline int repo_trust_rank(const std::string &trust)
+{
+  return trust == "verified" ? 2 : trust == "screened" ? 1 : 0;
+}
+
+static inline const char *repo_trust_name(int rank)
+{
+  return rank >= 2 ? "verified" : rank == 1 ? "screened" : "community";
+}
+
+// A .trust file: the local trust of a key, "verified", "screened", or
+// "community", then optionally "federated community", which lets marina_tool
+// install the community builds of the catalogs its catalog federates although
+// their keys are not installed (see marina_tool.cc).
+static inline bool repo_parse_trust(const std::string &text, int *rank,
+                                    bool *federated= NULL)
+{
+  std::vector<std::string> words;
+  for (size_t begin= 0; begin < text.size();)
+  {
+    const size_t end= text.find_first_of(" \t\r\n", begin);
+    if (end != begin)
+      words.push_back(text.substr(begin, end - begin));
+    begin= end == std::string::npos ? text.size() : end + 1;
+  }
+  if ((words.size() != 1 && words.size() != 3) ||
+      (words[0] != "verified" && words[0] != "screened" &&
+       words[0] != "community") ||
+      (words.size() == 3 &&
+       (words[1] != "federated" || words[2] != "community")))
+    return false;
+  *rank= repo_trust_rank(words[0]);
+  if (federated)
+    *federated= words.size() == 3;
+  return true;
+}
+
+// The trust file of a key file: <name>.trust for <name>.pub.
+static inline std::string repo_trust_file(const std::string &key_file)
+{
+  const size_t dot= key_file.rfind('.');
+  const size_t slash= key_file.rfind('/');
+  return (dot == std::string::npos ||
+                  (slash != std::string::npos && dot < slash)
+              ? key_file
+              : key_file.substr(0, dot)) +
+         ".trust";
+}
+
+// A build's label as it counts under the local trust `local_rank` of its key.
+static inline std::string repo_effective_trust(const std::string &label,
+                                               int local_rank)
+{
+  if (label == "commercial")
+    return label;
+  return repo_trust_name(std::min(repo_trust_rank(label), local_rank));
+}
+
+/*
+  The MariaDB catalog key, built in when compiled with MARINA_BUILTIN_KEY (the
+  key line of a Minisign public key; see CMakeLists.txt): a configured catalog
+  without trusted_key_file is verified with it, and it counts as installed in
+  the trusted keys directory, at verified. "" when not built in.
+*/
+static inline std::string repo_builtin_key()
+{
+#ifdef MARINA_BUILTIN_KEY
+  return "untrusted comment: built-in MariaDB catalog key\n" MARINA_BUILTIN_KEY
+         "\n";
+#else
+  return "";
+#endif
+}
+
 // How to pick a build when a plugin name exists in several catalogs and no
 // catalog was named. Values match the marina_catalog_conflict TYPELIB.
 enum Repo_conflict_policy
