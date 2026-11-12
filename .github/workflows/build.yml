@@ -1,0 +1,36 @@
+# Copyright (c) 2026 MariaDB Foundation
+# Copyright (c) 2026 Frederic Descamps
+# SPDX-License-Identifier: GPL-2.0-only
+
+name: Build and package MARINA plugin
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    uses: lefred/mariadb-plugin-ci/.github/workflows/build-plugin.yml@main
+    with:
+      plugin_name: marina
+      plugin_directory: marina
+      build_target: marina
+      plugin_library: marina.so
+
+      sdk_image: quay.io/lefred14/mariadb-plugin-build
+      mariadb_versions: |
+          13.0.2
+          13.1.1
+
+      cmake_options: -DPLUGIN_DATE_EXTRA=DYNAMIC
+      test_suite: marina
+      run_tests: false
