@@ -1,0 +1,38 @@
+# Copyright (c) 2026 MariaDB Foundation
+# Copyright (c) 2026 Frederic Descamps
+# SPDX-License-Identifier: GPL-2.0-only
+
+name: Build and package MARINA plugin
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    uses: lefred/mariadb-plugin-ci/.github/workflows/build-plugin-new.yml@v1
+    with:
+       # Autobake build IDs: 11.4.14, 118.10, 12.3.4, 13.1.2, 13.2.0
+      mariadb_versions: |
+        77519
+        77521
+        77522
+        77100
+        77144
+       #test_suites: marina
+       extra_packages_deb: libcurl4-openssl-dev libarchive-dev
+       extra_packages_rpm: libcurl-devel libarchive-devel openssl-devel
+       package_formats: deb rpm tgz
+       parallel: "4"
+       almalinux_version: "10"
+       allow_partial_release: true
+
