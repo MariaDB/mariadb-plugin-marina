@@ -7,8 +7,8 @@ CMAKE_MINIMUM_REQUIRED(VERSION 3.12)
 PROJECT(marina)
 
 SET(PLUGIN_AUTHOR "lefred")
-SET(PLUGIN_VERSION "0.2.0")
-SET(PLUGIN_HEX_VERSION "0x0002")
+SET(PLUGIN_VERSION "0.3.0")
+SET(PLUGIN_HEX_VERSION "0x0003")
 SET(PLUGIN_DESCRIPTION "Standalone Marina signed-catalog service")
 SET(PLUGIN_LICENSE "PLUGIN_LICENSE_GPL")
 SET(PLUGIN_MATURITY "MariaDB_PLUGIN_MATURITY_BETA")
@@ -120,7 +120,11 @@ SET(MARINA_PLUGIN_LIBRARIES
   CURL::libcurl ${MARINA_CRYPTO_LIBRARY})
 
 # Prefer Foundry; QUIET lets older servers use MYSQL_ADD_PLUGIN.
-FIND_PACKAGE(mariadb-plugin QUIET)
+# Inside a server source tree, build with the tree, even when the
+# MariaDB-devel package (the Foundry's mariadb-plugin) is installed too.
+IF(NOT COMMAND MYSQL_ADD_PLUGIN)
+  FIND_PACKAGE(mariadb-plugin QUIET)
+ENDIF()
 
 IF(COMMAND MARIADB_ADD_PLUGIN)
   MESSAGE(STATUS "Building marina using MARIADB_ADD_PLUGIN")

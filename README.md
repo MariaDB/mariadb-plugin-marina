@@ -507,6 +507,7 @@ SELECT marina_uninstall('vmstat', 'internal');
 | `marina_catalog_conflict` | `NEWEST` | What `marina_install` and `marina_update` do when called without a catalog and the plugin (or the requested `name@version`) has a compatible build in more than one catalog. `ERROR` fails and lists the catalogs, `NEWEST` picks the highest `PLUGIN_VERSION` (the first configured catalog wins a tie), and `FIRST` picks the catalog whose `[marina:NAME]` section appears first in the option files. |
 | `marina_federated_trust` | `LOCAL_KEYS` | Whose trust labels federated catalogs keep: `LOCAL_KEYS` as far as the local trust of the catalog's key in `marina_trusted_keys_dir` goes, `NONE` never. A label not kept counts as `community`. Takes effect at once. Requires `SUPER`. |
 | `marina_trusted_keys_dir` | `/etc/mariadb/marina/trusted.d` | Directory of Minisign public keys (`*.pub`, root-owned), each trusted as its `.trust` file says (`verified` without one), whose federated catalogs keep their trust labels that far under `LOCAL_KEYS`. Read at each refresh; set it in the option file. Empty means none. |
+| `marina_download_tracking` | `ON` | Identify this server to the catalogs that announce a download tracker, and report each install and update to them; see [Download tracking](#download-tracking). `OFF` sends nothing. Takes effect at once. |
 | `marina_license_dir` | `/etc/mariadb/marina/license.d` | Directory of license keys for encrypted builds, one `<key_id>.key` file each (root-owned, closed to other users). Read at each install or update; set it in the option file. |
 
 With `NEWEST`, any trusted catalog can take over a plugin name by publishing a
@@ -518,6 +519,52 @@ are configured side by side, or pass the catalog explicitly.
 | Variable | Description |
 | --- | --- |
 | `marina_message` | Result of the last refresh or plugin operation. |
+
+## Download tracking
+
+A catalog can ask to count its installs: its signed catalog then names a
+`download_tracker`. Only such a catalog gets anything; the others never see
+more than an anonymous download.
+
+- **At each refresh,** the request for that catalog's `catalog.json` carries
+  the server's identity in `Marina-*` headers: `@@server_uid`, the flavor, the
+  server version (`11.8.3`), the operating system, the architecture
+  and the module's version. The first refresh after a catalog announces a
+  tracker is still anonymous. The hostname is never sent.
+- **After each install and update** that succeeds, the module posts a report
+  to the tracker of the catalog the build came from: the operation, the
+  build (name, version, library, SHA-256), the version it replaced, and the
+  same identity. A reinstall is reported too.
+
+A report never changes the result of the install: it is sent in the
+background (2 s to connect, 5 s in all, no redirect, no retry), and a
+failure is a warning in the error log. The tracker also sees the address the
+requests come from.
+
+### Privacy
+
+What a tracker learns is about the database server, not about its users:
+the module never sends a hostname, a user name, a schema, or any data from
+the database. But the server's ID (`@@server_uid`) identifies the machine, and the
+address the requests come from can identify a person or an organization:
+in some jurisdictions (the GDPR in the European Union, for example), both
+are personal data.
+
+The tracker belongs to the catalog's owner, who decides what it keeps. When
+it is Marina Server's `downloads` module:
+
+| Data | Contents | Kept |
+|---|---|---|
+| Install counters | one count per plugin, version, flavor, server version, operating system, architecture and operation: no server ID, no address | forever |
+| Reports | each install and update: the build, the server's ID and details, and the address | 3 years, then deleted |
+| Servers | each server seen: its ID, latest details and address, first and last seen | 3 years after it was last seen, then deleted |
+
+Visitors of the catalog see only each plugin's total installs; the details
+are for the catalog's staff.
+
+To send nothing, turn it off with `marina_download_tracking=OFF`: the module then sends neither the headers nor
+the reports, to any catalog. The protocol is in Marina Server's *Catalog
+protocol* page.
 
 ## How operations work
 
@@ -591,7 +638,7 @@ result of `marina_install` and `marina_update`. Marina never manages
   file (see [The installer](#the-installer-marina_tool)).
 - Archive members must be safe relative paths to regular files or
   directories; links, special files, and path traversal are refused.
-- Size limits: catalog 4 MiB, signature 16 KiB, public key 4 KiB, download
+- Size limits: catalog 32 MiB, signature 16 KiB, public key 4 KiB, download
   256 MiB, archive 1 GiB once extracted.
 - Installing, updating, uninstalling, and refreshing require `SUPER`.
 

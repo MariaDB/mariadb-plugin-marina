@@ -22,11 +22,11 @@ jobs:
     uses: lefred/mariadb-plugin-ci/.github/workflows/build-plugin-new.yml@v1
     with:
       mariadb_versions: |
-        77519
-        77521
-        77522
-        77100
-        77144
+        11.4
+        11.8
+        12.3
+        13.1
+        13.2
       #test_suites: marina
       extra_packages_deb: libcurl4-openssl-dev libarchive-dev
       extra_packages_rpm: libcurl-devel libarchive-devel openssl-devel
