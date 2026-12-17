@@ -1,3 +1,6 @@
+[mariadb]
+plugin-load-add=marina.so
+
 [marina:marina]
 catalog_url=https://marina.mariadb.org/catalog.json
 # no key required as it is built-in
