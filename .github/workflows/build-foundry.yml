@@ -32,7 +32,7 @@ jobs:
       extra_packages_rpm: libcurl-devel libarchive-devel openssl-devel
       package_formats: deb rpm tgz
       parallel: "4"
-      almalinux_version: "10"
+      almalinux_version: "9 10"
       fedora_versions: 43 44 45
       allow_partial_release: true
 
