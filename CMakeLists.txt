@@ -17,6 +17,13 @@ OPTION(MARINA_DEBUG_INFO "Include debug information in the Marina plugin" OFF)
 
 INCLUDE(CheckIncludeFile)
 
+SET(marina_default_key "")
+IF(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/keys/marina.pub")
+  SET(marina_default_key "${CMAKE_CURRENT_SOURCE_DIR}/keys/marina.pub")
+ENDIF()
+SET(MARINA_BUILTIN_KEY_FILE "${marina_default_key}" CACHE FILEPATH
+  "Minisign public key built into Marina as the MariaDB catalog key")
+
 FIND_PACKAGE(CURL REQUIRED)
 FIND_PACKAGE(LibArchive REQUIRED)
 
@@ -135,6 +142,7 @@ IF(COMMAND MARIADB_ADD_PLUGIN)
     AUTHOR "${PLUGIN_AUTHOR}"
     VERSION "${PLUGIN_VERSION}"
     DESCRIPTION "${PLUGIN_DESCRIPTION}"
+    CONFIG "${CMAKE_CURRENT_SOURCE_DIR}/${PLUGIN_NAME}.cnf"
     LINK_LIBRARIES ${MARINA_PLUGIN_LIBRARIES})
 ELSEIF(COMMAND MYSQL_ADD_PLUGIN)
   MESSAGE(STATUS "Building marina using legacy MYSQL_ADD_PLUGIN")
