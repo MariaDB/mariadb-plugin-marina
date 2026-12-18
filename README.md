@@ -665,8 +665,9 @@ cmake --build build --target marina
 ```
 
 The `marina` target also builds `marina_tool`. `make install` puts it in
-`<plugin_dir>/marina_tool_dir`, and the server RPM gives it the ownership and
-modes above; elsewhere, set them as in the [Quick start](#quick-start).
+`<plugin_dir>/marina_tool_dir`. The RPM gives it the ownership and modes
+above, and so does the DEB, from its `postinst`; elsewhere, set them as in the
+[Quick start](#quick-start).
 
 It uses `MARIADB_ADD_PLUGIN` when the MariaDB plugin infrastructure (MariaDB
 Foundry) is available and falls back to `MYSQL_ADD_PLUGIN` otherwise.

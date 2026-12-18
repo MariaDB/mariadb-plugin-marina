@@ -202,6 +202,25 @@ IF(TARGET marina AND NOT TARGET marina_tool)
       STRING(REPLACE "%{mysqld_user}" mysql marina_tool_filelist
         "${marina_tool_filelist}")
       SET(CPACK_RPM_USER_FILELIST ${marina_tool_filelist})
+      # CPack DEB has no %attr: every file in a .deb is root-owned, with the
+      # modes of the staged tree. Set the owner and modes in postinst, on
+      # every configure, as MariaDB's own .deb does for auth_pam_tool_dir.
+      # mariadb-server (a Depends) has created the mysql user by then.
+      SET(marina_postinst "${CMAKE_CURRENT_BINARY_DIR}/deb/postinst")
+      FILE(WRITE "${marina_postinst}"
+        "#!/bin/sh\n"
+        "set -e\n"
+        "if [ \"$1\" = configure ]; then\n"
+        "  d='${INSTALL_PLUGINDIRABS}/marina_tool_dir'\n"
+        "  chown mysql:root \"$d\"\n"
+        "  chmod 0700 \"$d\"\n"
+        "  chown root:root \"$d/marina_tool\"\n"
+        "  chmod 4755 \"$d/marina_tool\"\n"
+        "fi\n"
+        "exit 0\n")
+      LIST(APPEND CPACK_DEBIAN_PACKAGE_CONTROL_EXTRA "${marina_postinst}")
+      # Gives the maintainer scripts mode 0755 in the control archive.
+      SET(CPACK_DEBIAN_PACKAGE_CONTROL_STRICT_PERMISSION TRUE)
     ELSE()
       SET(CPACK_RPM_server_USER_FILELIST ${CPACK_RPM_server_USER_FILELIST}
           ${marina_tool_filelist} PARENT_SCOPE)
