@@ -337,6 +337,10 @@ says on trust:
   `/usr/lib64/mysql/plugin`). Other files, such as a `README` at the top, are
   left out with a warning. A `tar.gz` without that layout installs only the
   library its statement names, as before.
+- The `.cnf` that Foundry's `MARIADB_ADD_PLUGIN` writes for a plugin that
+  names no `CONFIG`, which only says `[mariadb]` and
+  `plugin-load-add=<soname>`, is left out: `INSTALL SONAME` already loads the
+  plugin at every start. A `.cnf` with anything else in it is installed.
 - A build below `verified` may install only in the plugin directory,
   `<basedir>/share/mariadb/<name>/`, and `/etc/mariadb/<name>/`, and no
   set-user-ID or set-group-ID file: the install fails, listing what it
@@ -366,9 +370,12 @@ plugin checks dependencies.
 ### systemd, SELinux, and AppArmor
 
 `mariadb.service` sets `ProtectSystem=full`, which makes `/usr` and `/etc`
-read-only for the server and every process it starts, the tool included. Allow
-writes to the plugin directory, and to the other directories your builds
-install in; file ownership still keeps the server's user out:
+read-only for the server and every process it starts, the tool included. The
+RPM and DEB packages install a drop-in, `mariadb.service.d/marina.conf`, that
+allows writes to the plugin directory and to the server's configuration
+directory (`/etc/my.cnf.d` or `/etc/mysql/mariadb.conf.d`), where builds put
+their `.cnf` files. Elsewhere, or for other directories your builds install
+in, allow writes yourself; file ownership still keeps the server's user out:
 
 ```sh
 sudo systemctl edit mariadb
@@ -376,7 +383,7 @@ sudo systemctl edit mariadb
 
 ```ini
 [Service]
-ReadWritePaths=/usr/lib64/mysql/plugin
+ReadWritePaths=/usr/lib64/mysql/plugin /etc/my.cnf.d
 ```
 
 Under SELinux, the tool runs in the server's `mysqld_t` domain, which may not

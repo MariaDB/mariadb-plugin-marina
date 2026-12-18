@@ -192,11 +192,47 @@ IF(TARGET marina AND NOT TARGET marina_tool)
     ELSE()
       SET(marina_user "%{mysqld_user}")
     ENDIF()
-    SET(CPACK_RPM_server_USER_FILELIST ${CPACK_RPM_server_USER_FILELIST}
-        "%attr(700,${marina_user},-) ${INSTALL_PLUGINDIRABS}/marina_tool_dir"
+    # %dir: an %attr on a directory entry would cover the tool in it too.
+    SET(marina_tool_filelist
+        "%attr(700,${marina_user},-) %dir ${INSTALL_PLUGINDIRABS}/marina_tool_dir"
         "%attr(4755,root,-) ${INSTALL_PLUGINDIRABS}/marina_tool_dir/marina_tool")
-    SET(CPACK_RPM_server_USER_FILELIST ${CPACK_RPM_server_USER_FILELIST}
-        PARENT_SCOPE)
+    IF(mariadb-plugin_FOUND)
+      # A Foundry build makes one package, without components, and has no
+      # %{mysqld_user} macro.
+      STRING(REPLACE "%{mysqld_user}" mysql marina_tool_filelist
+        "${marina_tool_filelist}")
+      SET(CPACK_RPM_USER_FILELIST ${marina_tool_filelist})
+    ELSE()
+      SET(CPACK_RPM_server_USER_FILELIST ${CPACK_RPM_server_USER_FILELIST}
+          ${marina_tool_filelist} PARENT_SCOPE)
+    ENDIF()
+  ENDIF()
+
+  # mariadb.service sets ProtectSystem=full, which makes /usr and /etc
+  # read-only for the server and the tool it starts: ship a drop-in that lets
+  # them write in the plugin directory and in the server's configuration
+  # directory, where builds put their .cnf files. File ownership still keeps
+  # the server's user out. A leading '-' keeps the unit starting if a
+  # directory is missing.
+  IF(INSTALL_SYSTEMD_UNITDIR AND INSTALL_PLUGINDIRABS)
+    SET(marina_rw_paths "-${INSTALL_PLUGINDIRABS}")
+    IF(INSTALL_SYSCONF2DIR MATCHES "^/")
+      STRING(APPEND marina_rw_paths " -${INSTALL_SYSCONF2DIR}")
+    ENDIF()
+    SET(marina_dropin "${CMAKE_CURRENT_BINARY_DIR}/marina-systemd.conf")
+    FILE(WRITE "${marina_dropin}"
+      "# Installed by the Marina plugin: marina_tool installs plugins in these\n"
+      "# directories, which ProtectSystem=full makes read-only.\n"
+      "[Service]\n"
+      "ReadWritePaths=${marina_rw_paths}\n")
+    FOREACH(unit mariadb.service mariadb@.service)
+      INSTALL(FILES "${marina_dropin}"
+        DESTINATION "${INSTALL_SYSTEMD_UNITDIR}/${unit}.d"
+        RENAME marina.conf COMPONENT Server)
+    ENDFOREACH()
+    # Leave the systemd directories to the systemd package.
+    LIST(APPEND CPACK_RPM_EXCLUDE_FROM_AUTO_FILELIST_ADDITION
+      /usr/lib/systemd /usr/lib/systemd/system)
   ENDIF()
 ENDIF()
 

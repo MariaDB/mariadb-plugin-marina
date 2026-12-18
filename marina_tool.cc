@@ -45,7 +45,9 @@
                        lib64 directory is in
     The test suites the build ships for mtr (mariadb-test/, mysql-test/,
     and share/mariadb-test/ or share/mysql-test/) and the build's metadata
-    (a .yml file at the top of the layout) are left out without a word;
+    (a .yml file at the top of the layout) are left out without a word, and
+    so is the .cnf MARIADB_ADD_PLUGIN writes when a plugin names none, which
+    only loads the library (see is_default_config());
     other files are left out, with a warning. A tar.gz without
     lib/plugin/<soname>, at its top or under one top directory, installs only
     the library its statement names (member), as <plugin_dir>/<soname>;
@@ -697,6 +699,53 @@ static bool is_package_only(const std::vector<std::string> &parts)
 }
 
 /*
+  Whether `planned` is the configuration file MARIADB_ADD_PLUGIN writes for a
+  plugin that names none: a .cnf under /etc (or <etc>) that only says
+  "[mariadb]" and "plugin-load-add=<soname>". The plugin loads what the tool
+  installs with INSTALL SONAME, which the server remembers, so that file would
+  only load the library a second time at the next start. It is not installed
+  and not reported. Blank lines, comments, and spaces do not count.
+*/
+static bool is_default_config(const Planned &planned,
+                              const std::string &soname)
+{
+  if (!planned.config || !ends_with(planned.target, ".cnf"))
+    return false;
+  const auto trim= [](std::string s)
+  {
+    const char *space= " \t\r";
+    s.erase(0, s.find_first_not_of(space));
+    s.erase(s.find_last_not_of(space) + 1);
+    return s;
+  };
+  std::vector<std::string> lines;
+  size_t start= 0;
+  while (start <= planned.data.size())
+  {
+    size_t end= planned.data.find('\n', start);
+    if (end == std::string::npos)
+      end= planned.data.size();
+    const std::string line=
+        trim(planned.data.substr(start, end - start));
+    if (!line.empty() && line[0] != '#' && line[0] != ';')
+      lines.push_back(line);
+    start= end + 1;
+  }
+  if (lines.size() != 2 || lines[0] != "[mariadb]")
+    return false;
+  const size_t equals= lines[1].find('=');
+  if (equals == std::string::npos)
+    return false;
+  std::string key= trim(lines[1].substr(0, equals));
+  std::replace(key.begin(), key.end(), '_', '-');
+  const std::string value= trim(lines[1].substr(equals + 1));
+  return key == "plugin-load-add" &&
+         (value == soname ||
+          (ends_with(soname, ".so") &&
+           value == soname.substr(0, soname.size() - 3)));
+}
+
+/*
   The files of a build: `payload` is a library, or a tar.gz (see the top of
   this file). `skipped` gets the members outside Marina's layout.
 */
@@ -780,6 +829,8 @@ static bool plan_build(const Statement &statement, const std::string &payload,
     /* Nobody but root may write what the tool installs. */
     planned.mode&= ~(mode_t) 022;
     planned.config= is_config(planned.target);
+    if (is_default_config(planned, statement.soname))
+      continue;
     plan->push_back(std::move(planned));
   }
   return true;
