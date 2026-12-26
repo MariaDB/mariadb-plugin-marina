@@ -2100,11 +2100,22 @@ static bool install(const std::string &name, std::string *error,
   if (!tool_write("install", selected, data, &warnings, error))
     return false;
   /* Marina did not remove the build still mapped: it can be any. */
-  if (library_mapped(selected.soname))
+  const bool stale_mapping= library_mapped(selected.soname);
+  if (stale_mapping)
     mapped_builds.emplace(selected.soname, "");
   if (!load_library(selected.soname, error))
   {
     rollback_install(selected.soname, error);
+    /*
+      dlopen() returns the library already mapped under the same path, and a
+      library that cannot be unloaded (one with STB_GNU_UNIQUE symbols, as C++
+      code often has) stays mapped after a failed or removed installation:
+      the server checked that earlier build, not the one Marina wrote.
+    */
+    if (stale_mapping)
+      *error+= ". An earlier build of " + selected.soname +
+               " stays loaded in this server process and was used instead: "
+               "restart MariaDB, then retry";
     return false;
   }
   *notice=
