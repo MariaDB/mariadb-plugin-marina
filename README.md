@@ -420,7 +420,7 @@ One row per build in the loaded catalogs.
 | `REPOSITORY` | Source repository URL of the plugin. |
 | `PLUGIN_VERSION` | Version published in the catalog. |
 | `INSTALLED` | `YES` when the library exists in the plugin directory. |
-| `LOADED` | `YES` when the server currently has the library loaded. |
+| `LOADED` | `YES` when the server has loaded all the plugins of the library. `NO` for an installed library that is partly loaded: `marina_install` loads the rest. |
 | `INSTALLED_VERSION` | Version recorded at installation, or reported by the loaded plugin. |
 | `INSTALLED_BUILD` | `YES` on the one entry Marina installed the library from: same catalog, version, and SHA-256. Entries that share the library file show `INSTALLED` = `YES` but `NO` here. Always `NO` for a library Marina did not install. |
 | `PLUGIN_TYPES` | Plugin types; taken from the loaded plugin when it is loaded. |
@@ -437,11 +437,18 @@ One row per build in the loaded catalogs.
 | `TRUST` | `verified`, `screened`, `community`, or `commercial`: the build's trust label as it counts on this server: no higher than the local trust of the key that signed its catalog, and `community` for a federated catalog whose key is not in `marina_trusted_keys_dir`. `commercial` always counts. See [Trust is decided locally](#trust-is-decided-locally). |
 | `DECLARED_TRUST` | The label the build's own catalog gives: `verified` (staff reviewed the code and tested the build), `screened` (automated checks passed), `community` (no review, and the default), or `commercial` (installs only where the catalog's key is present; see [Commercial builds](#commercial-builds)). Catalogs that predate the field say `certification`: `certified` reads as `verified`, anything else as `community`. |
 | `FOUNDRY_BUILD` | `YES` when MariaDB Foundry compiled the build from source. |
+| `RESTART_REQUIRED` | `YES` when the server still runs the previous build of the library, and loads the installed one at its next start (see [Updates that need a restart](#updates-that-need-a-restart)). |
 
 A build is **compatible** when its architecture is `any` or the server's
 architecture, and its `MARIADB_VERSION` is `any` or a prefix of the running
-server version (`11.4` matches `11.4.5`). Only compatible builds can be
-installed.
+server version (`11.4` matches `11.4.5`). A build the catalog marks with a TLS
+library (`tls_library`: `openssl` or `wolfssl`) must also match the library the
+server was built with: such a build calls the server's TLS functions, so it
+loads only into a server with the same library. MariaDB's binary tarballs
+bundle WolfSSL; distribution packages and MariaDB's own rpm and deb packages
+use the system OpenSSL. The plugin tells them apart by the functions the
+running server provides, and offers every build when it finds neither. Only
+compatible builds can be installed.
 
 ### Functions
 
@@ -592,7 +599,9 @@ installation stops instead of overwriting it.
 **Update.** Only a plugin Marina installed can be updated. The new build is
 downloaded and verified while the current version keeps running. The old
 library is then unloaded, its files moved aside as `<file>.marina.backup`, and
-the new build installed. If writing or loading the new version fails, the
+the new build installed and loaded. A storage engine, or a plugin in use, is
+not unloaded: the new build is loaded at the next start (see
+[Updates that need a restart](#updates-that-need-a-restart)). If writing or loading the new version fails, the
 previous files are restored and the library loaded again. A plugin that was
 not loaded before the update stays unloaded. Configuration files are never
 replaced: a new one is written as `<file>.marinanew`.
@@ -601,7 +610,9 @@ replaced: a new one is written as `<file>.marinanew`.
 is unloaded if it is loaded, then the files its install listed and its
 metadata are removed; a configuration file you changed is kept as
 `<file>.marinasave`. A library installed by other means is left to whoever
-installed it.
+installed it. A plugin that connections still use stays in memory until they
+close, and cannot be installed again before that. The tables of a storage
+engine are not checked: they cannot be read until it is installed again.
 
 **Dependencies.** `marina_install` and `marina_update` refuse a build while a
 catalog plugin named in its `DEPENDENCIES` is not loaded, or is loaded in a
@@ -617,6 +628,34 @@ checked is the one Marina recorded at install, else the loaded library's.
 Other text, such as `libcurl 7.68 or later`, and names no catalog lists, such
 as a plugin the server ships, are not checked. `marina_uninstall` is
 refused while a loaded plugin requires the one being removed.
+
+### Updates that need a restart
+
+Updating a library that has a storage engine only replaces its files:
+
+```text
+Updated duckdb to 2.0; restart MariaDB to load it: the server still runs the previous build
+```
+
+The previous version keeps running, and its tables stay available, until the
+restart. Unloading an engine would make its tables fail during the update,
+connections that used it keep it in memory, and the server can keep running
+the old code after loading the library again. For the same reasons, an update
+ends this way for any other plugin that is in use, or whose old code stays in
+memory once unloaded. So does installing another build of a library that was
+uninstalled since the server started.
+
+Until the restart, `RESTART_REQUIRED` is `YES` and the plugin cannot be updated
+again. Then run `marina_install('duckdb')` once: it loads the plugins the new
+build added to the library, if any, and removes the backup of the previous
+version. The next update or uninstall removes it too.
+
+If the new version does not work, restore the previous one as root, before or
+after the restart, then restart MariaDB:
+
+```sh
+/usr/lib/mysql/plugin/marina_tool_dir/marina_tool restore ha_duckdb.so
+```
 
 The plugin's install and usage messages from the catalog are appended to the
 result of `marina_install` and `marina_update`. Marina never manages
@@ -690,6 +729,14 @@ status, and repository configuration errors:
 ```sh
 cd build/mysql-test
 ./mtr --suite=marina
+```
+
+`tests/storage_engine.py` installs, updates, and uninstalls plugins, among them
+storage engines, from a signed local catalog, with server restarts. Run it as
+root in a disposable container with MariaDB, Marina, and Minisign installed:
+
+```sh
+python3 tests/storage_engine.py [ha_duckdb.so]
 ```
 
 ## License

@@ -21,6 +21,7 @@
 #include "marina_tool.h"
 
 #include <curl/curl.h>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -68,6 +69,11 @@ struct Repo_entry
     commercial.
   */
   std::string trust, foundry_build;
+  /*
+    The TLS library of the server the build calls into: openssl or wolfssl;
+    empty when the build doesn't depend on it.
+  */
+  std::string tls_library;
   /*
     The Marina catalog that first published the build, when this catalog got
     it from another one through a Proxy or Cherry pick source.
@@ -148,6 +154,18 @@ static my_bool download_tracking= 1;
 static std::map<std::string, std::string> catalog_trackers;
 static std::map<std::string, std::string> catalog_urls;
 #define MAX_TRACKER_URL 2048
+
+static std::string join(const std::vector<std::string> &items)
+{
+  std::string result;
+  for (const std::string &item : items)
+  {
+    if (!result.empty())
+      result+= ", ";
+    result+= item;
+  }
+  return result;
+}
 
 static void set_message(const std::string &s)
 {
@@ -514,7 +532,9 @@ static bool parse_catalog(const std::string &json,
         !json_string_field(obj, len, "plain_sha256", &e.plain_sha256, false,
                            error) ||
         !json_string_field(obj, len, "build_signature", &e.build_signature,
-                           false, error))
+                           false, error) ||
+        !json_string_field(obj, len, "tls_library", &e.tls_library, false,
+                           error))
       return false;
     /* An unknown cipher is reported when the build is installed. */
     if (!e.encryption.empty() &&
@@ -883,13 +903,37 @@ static std::string local_architecture()
 #endif
 }
 
+/*
+  The TLS library this server was built with, from the functions it
+  provides to plugins: "wolfssl" (MariaDB's binary tarballs bundle it),
+  "openssl", or "" when neither is found.
+*/
+static const std::string &server_tls_library()
+{
+  static const std::string library= [] {
+    if (dlsym(RTLD_DEFAULT, "wolfSSL_CTX_new"))
+      return std::string("wolfssl");
+    if (dlsym(RTLD_DEFAULT, "SSL_CTX_new"))
+      return std::string("openssl");
+    return std::string();
+  }();
+  return library;
+}
+
 static bool compatible(const Repo_entry &e)
 {
   std::string version(server_version);
+  /*
+    A build that calls TLS functions uses the server's: it loads only into
+    a server built with the same library. When the server's can't be told,
+    every build is offered.
+  */
+  const std::string &tls= server_tls_library();
   return (e.architecture == "any" || e.architecture == local_architecture()) &&
          (e.mariadb_version == "any" ||
           version.compare(0, e.mariadb_version.size(), e.mariadb_version) ==
-              0);
+              0) &&
+         (e.tls_library.empty() || tls.empty() || e.tls_library == tls);
 }
 
 static std::string sha256_hex(const std::string &data)
@@ -1188,8 +1232,7 @@ static bool tool_file_action(const char *action, const std::string &soname,
   return true;
 }
 
-static bool sql_soname(const char *command, const std::string &soname,
-                       std::string *error)
+static bool run_sql(const std::string &sql, std::string *error)
 {
   MYSQL *mysql= mysql_init(NULL);
   if (!mysql || !mysql_real_connect_local(mysql))
@@ -1199,12 +1242,144 @@ static bool sql_soname(const char *command, const std::string &soname,
       mysql_close(mysql);
     return false;
   }
-  std::string sql= std::string(command) + " SONAME '" + soname + "'";
   bool failed= mysql_real_query(mysql, sql.data(), sql.size()) != 0;
   if (failed)
-    *error= std::string(command) + " SONAME failed: " + mysql_error(mysql);
+    *error= mysql_error(mysql);
   mysql_close(mysql);
   return !failed;
+}
+
+/* Runs a query and returns the first column of its rows. */
+static bool sql_column(const std::string &sql, std::vector<std::string> *values,
+                       std::string *error)
+{
+  values->clear();
+  MYSQL *mysql= mysql_init(NULL);
+  if (!mysql || !mysql_real_connect_local(mysql))
+  {
+    *error= "Local SQL connection could not be opened";
+    if (mysql)
+      mysql_close(mysql);
+    return false;
+  }
+  MYSQL_RES *result= NULL;
+  bool failed= mysql_real_query(mysql, sql.data(), sql.size()) != 0 ||
+               !(result= mysql_store_result(mysql));
+  if (failed)
+    *error= mysql_error(mysql);
+  else
+  {
+    while (MYSQL_ROW row= mysql_fetch_row(result))
+      if (row[0])
+        values->push_back(row[0]);
+    mysql_free_result(result);
+  }
+  mysql_close(mysql);
+  return !failed;
+}
+
+/*
+  Removes the rows of mysql.plugin that name a plugin of `soname` the server
+  does not hold, or holds DELETED: the library was missing at startup, or was
+  removed by hand.
+  UNINSTALL SONAME goes by the loaded library and leaves them, and INSTALL
+  SONAME fails on them with a duplicate key once the plugin initializes.
+  UNINSTALL PLUGIN removes such a row without touching anything loaded, and,
+  unlike a DELETE, is not replicated.
+*/
+static bool remove_stale_registrations(const std::string &soname,
+                                       std::string *error)
+{
+  /*
+    Two queries: mysql.plugin and information_schema need not share a
+    collation, which a comparison between their columns requires.
+  */
+  std::vector<std::string> names, held;
+  if (!sql_column("SELECT name FROM mysql.plugin WHERE dl = '" + soname + "'",
+                  &names, error))
+  {
+    *error= "Cannot read mysql.plugin: " + *error;
+    return false;
+  }
+  if (names.empty())
+    return true;
+  /* A DELETED plugin waits for its users only: its row is stale too. */
+  if (!sql_column("SELECT PLUGIN_NAME FROM information_schema.PLUGINS "
+                  "WHERE PLUGIN_STATUS <> 'DELETED'",
+                  &held, error))
+  {
+    *error= "Cannot read information_schema.PLUGINS: " + *error;
+    return false;
+  }
+  for (const std::string &name : names)
+  {
+    if (std::any_of(held.begin(), held.end(), [&](const std::string &h) {
+          return !strcasecmp(h.c_str(), name.c_str());
+        }))
+      continue;
+    std::string quoted;
+    for (char c : name)
+      quoted+= c == '`' ? std::string("``") : std::string(1, c);
+    if (!run_sql("UNINSTALL PLUGIN IF EXISTS `" + quoted + "`", error))
+    {
+      *error= "Cannot remove the registration of plugin " + name + ": " +
+              *error;
+      return false;
+    }
+  }
+  return true;
+}
+
+/* Registers and loads the plugins of `soname` that are not loaded yet. */
+static bool load_library(const std::string &soname, std::string *error)
+{
+  /* Best effort: a row left here fails INSTALL SONAME with a duplicate key. */
+  std::string ignored;
+  remove_stale_registrations(soname, &ignored);
+  if (run_sql("INSTALL SONAME '" + soname + "'", error))
+    return true;
+  *error= "INSTALL SONAME failed: " + *error;
+  return false;
+}
+
+/*
+  IF EXISTS: without it, a plugin of the library missing from mysql.plugin
+  fails the statement, after it unloaded the others. A plugin still in use
+  is not an error for the server, which leaves it DELETED (see
+  Library_state).
+*/
+static bool unload_library(const std::string &soname, std::string *error)
+{
+  if (run_sql("UNINSTALL SONAME IF EXISTS '" + soname + "'", error))
+    return true;
+  *error= "UNINSTALL SONAME failed: " + *error;
+  return false;
+}
+
+/*
+  Undoes an installation whose library would not load: unloads what did, drops
+  its registrations, and removes the file Marina wrote, so that a new attempt
+  starts from a clean state. Adds the outcome to `error`.
+*/
+static void rollback_install(const std::string &soname, std::string *error)
+{
+  std::string undo_error;
+  if (unload_library(soname, &undo_error) &&
+      remove_stale_registrations(soname, &undo_error) &&
+      tool_file_action("uninstall", soname, &undo_error))
+    *error+= ". The build was removed";
+  else
+    *error+= ". The build could not be removed: " + undo_error;
+}
+
+/*
+  Cached tables keep a reference to their storage engine: closes the unused
+  ones. LOCAL keeps the statement out of the binary log.
+*/
+static void flush_cached_tables()
+{
+  std::string ignored;
+  run_sql("FLUSH LOCAL TABLES", &ignored);
 }
 
 /*
@@ -1401,43 +1576,182 @@ static bool installed_build(const Repo_entry &e)
          version == e.version && sha256 == e.sha256 && catalog == e.catalog;
 }
 
-struct Loaded_version_context
+/*
+  The plugins of a library in the server. UNINSTALL leaves a plugin in use
+  DELETED: it is gone from mysql.plugin, but keeps its name until its last
+  user is done, and INSTALL SONAME skips it without an error meanwhile. A
+  storage engine is in use by its cached tables, and by every connection it
+  keeps data for, until that disconnects.
+*/
+struct Library_state
 {
-  const std::string &soname;
   std::string version;
-  bool loaded= false;
-  explicit Loaded_version_context(const std::string &name) : soname(name) {}
+  size_t declared= 0, ready= 0;
+  bool engine= false, busy= false;
+  std::vector<std::string> deleted;
+
+  bool loaded() const { return ready > 0; }
+  bool complete() const { return ready > 0 && ready == declared; }
 };
 
-static my_bool find_loaded_version(THD *, plugin_ref ref, void *opaque)
+struct Library_state_context
+{
+  const std::string &soname;
+  Library_state state;
+  explicit Library_state_context(const std::string &name) : soname(name) {}
+};
+
+static size_t declared_plugins(const st_plugin_dl *library, bool *engine= NULL)
+{
+  size_t count= 0;
+  for (const st_maria_plugin *plugin= library->plugins; plugin->info; ++plugin)
+  {
+    ++count;
+    if (engine && plugin->type == MYSQL_STORAGE_ENGINE_PLUGIN)
+      *engine= true;
+  }
+  return count;
+}
+
+static my_bool find_library_plugin(THD *, plugin_ref ref, void *opaque)
 {
   st_plugin_int *internal= plugin_ref_to_int(ref);
-  Loaded_version_context *context=
-      static_cast<Loaded_version_context *>(opaque);
+  Library_state_context *context= static_cast<Library_state_context *>(opaque);
   if (!internal || !internal->plugin_dl || !internal->plugin ||
       context->soname != std::string(internal->plugin_dl->dl.str,
                                      internal->plugin_dl->dl.length))
     return FALSE;
-  context->loaded= true;
-  if (context->version.empty() && internal->plugin->version_info)
-    context->version= internal->plugin->version_info;
+  Library_state &state= context->state;
+  if (!state.declared)
+    state.declared= declared_plugins(internal->plugin_dl, &state.engine);
+  if (internal->state == PLUGIN_IS_DELETED)
+  {
+    state.deleted.push_back(
+        std::string(internal->name.str, internal->name.length));
+    return FALSE;
+  }
+  state.ready++;
+  if (internal->ref_count > 1) /* one is this iteration's */
+    state.busy= true;
+  if (state.version.empty() && internal->plugin->version_info)
+    state.version= internal->plugin->version_info;
   return FALSE;
 }
 
-static bool loaded_version(const std::string &soname, std::string *version)
+static Library_state library_state(const std::string &soname)
 {
-  Loaded_version_context context(soname);
-  if (plugin_foreach(current_thd, find_loaded_version, MYSQL_ANY_PLUGIN,
-                     &context))
+  Library_state_context context(soname);
+  plugin_foreach_with_mask(current_thd, find_library_plugin, MYSQL_ANY_PLUGIN,
+                           PLUGIN_IS_READY | PLUGIN_IS_DELETED, &context);
+  return context.state;
+}
+
+/*
+  Whether the process still maps the library, loaded or not. dlclose() does
+  not unmap every library (one with STB_GNU_UNIQUE symbols, common in C++,
+  stays), and dlopen() then returns the old code, whatever the file is now.
+*/
+static bool library_mapped(const std::string &soname)
+{
+  /* The name the server opens it with (see plugin_dl_add()). */
+  char path[FN_REFLEN];
+  strxnmov(path, sizeof(path) - 1, opt_plugin_dir, "/", soname.c_str(), NullS);
+  (void) unpack_filename(path, path);
+  void *handle= dlopen(path, RTLD_LAZY | RTLD_NOLOAD);
+  if (!handle)
     return false;
-  if (context.loaded)
-    *version= context.version;
-  return context.loaded;
+  dlclose(handle);
+  return true;
+}
+
+/*
+  The SHA-256, as in the metadata, of the build whose code the process maps,
+  for each library whose file Marina replaced or removed since; empty when
+  unknown. operation_lock must be held.
+*/
+static std::map<std::string, std::string> mapped_builds;
+
+/* Whether only a restart gets the server to run the installed build. */
+static bool restart_required(const std::string &soname)
+{
+  auto mapped= mapped_builds.find(soname);
+  if (mapped == mapped_builds.end())
+    return false;
+  if (!library_mapped(soname))
+  {
+    mapped_builds.erase(mapped);
+    return false;
+  }
+  std::string version, sha256;
+  return read_installed_version(soname, &version, &sha256) &&
+         sha256 != mapped->second;
+}
+
+/* Refuses while a plugin of the library is DELETED but still in use. */
+static bool require_released(const std::string &soname, std::string *error)
+{
+  if (library_state(soname).deleted.empty())
+    return true;
+  flush_cached_tables();
+  const std::vector<std::string> deleted= library_state(soname).deleted;
+  if (deleted.empty())
+    return true;
+  *error= join(deleted) + " of " + soname +
+          " was uninstalled but is still in use: close the connections that "
+          "used it, or restart MariaDB, then retry";
+  return false;
+}
+
+/* Ends the result of an operation that restart_required() applies to. */
+#define RESTART_NOTICE                                                        \
+  "; restart MariaDB to load it: the server still runs the previous build"
+
+static bool update_backup_exists(const std::string &soname)
+{
+  struct stat st;
+  return !lstat((metadata_path(soname) + ".backup").c_str(), &st) ||
+         !lstat((std::string(opt_plugin_dir) + FN_LIBCHAR + soname +
+                 ".marina.backup")
+                    .c_str(),
+                &st);
+}
+
+/*
+  An update that needed a restart keeps its backup. Removes it once all the
+  plugins of the new build are loaded, registering those it added.
+*/
+static bool settle_backup(const std::string &soname, std::string *error)
+{
+  if (!update_backup_exists(soname))
+    return true;
+  if (restart_required(soname))
+  {
+    *error= "An update of " + soname +
+            " is waiting for a restart: restart MariaDB first";
+    return false;
+  }
+  Library_state state= library_state(soname);
+  std::string version, load_error;
+  if (state.loaded() && !state.complete())
+  {
+    load_library(soname, &load_error);
+    state= library_state(soname);
+  }
+  if (!state.complete() || !read_installed_version(soname, &version))
+  {
+    *error= "A previous update backup exists, and " + soname +
+            " is not fully loaded; manual recovery is required";
+    if (!load_error.empty())
+      *error+= ": " + load_error;
+    return false;
+  }
+  return tool_file_action("commit", soname, error);
 }
 
 /*
   Whether a build of the catalog plugin `name` is loaded, and its version:
-  the one Marina recorded when it installed it, else the loaded plugin's.
+  the one Marina recorded when it installed it, else the loaded plugin's, as
+  while an update waits for a restart. operation_lock must be held.
 */
 static bool catalog_plugin_loaded(const std::string &name,
                                   std::string *version)
@@ -1451,13 +1765,17 @@ static bool catalog_plugin_loaded(const std::string &name,
         sonames.push_back(e.soname);
   }
   for (const std::string &soname : sonames)
-    if (loaded_version(soname, version))
-    {
-      std::string installed;
-      if (read_installed_version(soname, &installed))
-        *version= installed;
-      return true;
-    }
+  {
+    const Library_state state= library_state(soname);
+    if (!state.loaded())
+      continue;
+    *version= state.version;
+    std::string installed;
+    if (!restart_required(soname) &&
+        read_installed_version(soname, &installed))
+      *version= installed;
+    return true;
+  }
   return false;
 }
 
@@ -1709,7 +2027,8 @@ static bool install(const std::string &name, std::string *error,
   std::lock_guard<std::mutex> operation_guard(operation_lock);
   Repo_entry selected;
   if (!catalog_entry(name, &selected, error, catalog, version) ||
-      !require_dependencies(selected, error))
+      !require_dependencies(selected, error) ||
+      !require_released(selected.soname, error))
     return false;
 
   std::string path= std::string(opt_plugin_dir) + FN_LIBCHAR + selected.soname;
@@ -1723,8 +2042,7 @@ static bool install(const std::string &name, std::string *error,
               path;
       return false;
     }
-    std::string installed_version, runtime_version, installed_sha256;
-    bool is_loaded= loaded_version(selected.soname, &runtime_version);
+    std::string installed_version, installed_sha256;
     bool trusted= read_installed_version(selected.soname, &installed_version,
                                          &installed_sha256);
     if (trusted && (installed_version != selected.version ||
@@ -1737,16 +2055,22 @@ static bool install(const std::string &name, std::string *error,
     }
     if (trusted)
     {
-      if (is_loaded)
+      /* Also loads the plugins missing from a partly loaded library. */
+      const bool complete= library_state(selected.soname).complete();
+      if (!complete && !load_library(selected.soname, error))
+        return false;
+      if (restart_required(selected.soname))
       {
         *notice= selected.name + " " + installed_version +
-                 " is already installed and loaded";
+                 " is already installed" + RESTART_NOTICE;
         return true;
       }
-      if (!sql_soname("INSTALL", selected.soname, error))
+      if (!settle_backup(selected.soname, error))
         return false;
-      *notice= "Loaded already-installed " + selected.name + " " +
-               installed_version;
+      *notice= complete ? selected.name + " " + installed_version +
+                              " is already installed and loaded"
+                        : "Loaded already-installed " + selected.name + " " +
+                              installed_version;
       return true;
     }
     *error= "Plugin path already exists without matching trusted repository "
@@ -1775,9 +2099,19 @@ static bool install(const std::string &name, std::string *error,
   std::string warnings;
   if (!tool_write("install", selected, data, &warnings, error))
     return false;
-  if (!sql_soname("INSTALL", selected.soname, error))
+  /* Marina did not remove the build still mapped: it can be any. */
+  if (library_mapped(selected.soname))
+    mapped_builds.emplace(selected.soname, "");
+  if (!load_library(selected.soname, error))
+  {
+    rollback_install(selected.soname, error);
     return false;
-  *notice= "Installed and loaded " + selected.name + " " + selected.version;
+  }
+  *notice=
+      restart_required(selected.soname)
+          ? "Installed " + selected.name + " " + selected.version +
+                RESTART_NOTICE
+          : "Installed and loaded " + selected.name + " " + selected.version;
   report_download("install", selected, std::string());
   if (!warnings.empty())
     *notice+= ". " + warnings;
@@ -1852,23 +2186,44 @@ static bool uninstall(const std::string &name, std::string *error,
                              : " from catalog '" + catalog + "'");
     return false;
   }
-  std::string ignored_version;
-  if (!read_installed_version(selected.soname, &ignored_version))
+  std::string ignored_version, installed_sha256;
+  if (!read_installed_version(selected.soname, &ignored_version,
+                              &installed_sha256))
   {
     *error= selected.soname + " was not installed by Marina: unload it with "
                               "UNINSTALL SONAME and remove it manually";
     return false;
   }
-  if (loaded_version(selected.soname, &ignored_version) &&
-      !sql_soname("UNINSTALL", selected.soname, error))
-    return false;
+  const Library_state state= library_state(selected.soname);
+  if (state.loaded())
+  {
+    if (state.engine || state.busy)
+      flush_cached_tables();
+    if (!unload_library(selected.soname, error))
+      return false;
+  }
+  /* Rows of plugins that are not loaded would fail the next start. */
+  std::string stale_error;
+  const bool stale_removed=
+      remove_stale_registrations(selected.soname, &stale_error);
+  if (library_mapped(selected.soname))
+    mapped_builds.emplace(selected.soname, installed_sha256);
   std::string warnings;
-  if (!tool_file_action("uninstall", selected.soname, error, &warnings))
+  if ((update_backup_exists(selected.soname) &&
+       !tool_file_action("commit", selected.soname, error)) ||
+      !tool_file_action("uninstall", selected.soname, error, &warnings))
   {
     *error= "Plugin unloaded but not removed: " + *error;
     return false;
   }
   *notice= "Removed " + selected.name + " (" + selected.soname + ")";
+  const std::vector<std::string> deleted=
+      library_state(selected.soname).deleted;
+  if (!deleted.empty())
+    *notice+= ". " + join(deleted) +
+              " stays in memory until the connections that used it close";
+  if (!stale_removed)
+    *notice+= ". " + stale_error;
   if (!warnings.empty())
     *notice+= ". " + warnings;
   return true;
@@ -1913,7 +2268,6 @@ static bool update(const std::string &name, std::string *error,
 
   std::string final_path=
       std::string(opt_plugin_dir) + FN_LIBCHAR + selected.soname;
-  std::string backup_path= final_path + ".marina.backup";
   struct stat st;
   if (lstat(final_path.c_str(), &st) || !S_ISREG(st.st_mode))
   {
@@ -1921,8 +2275,6 @@ static bool update(const std::string &name, std::string *error,
     return false;
   }
   std::string installed_version, installed_sha256;
-  std::string runtime_version;
-  bool was_loaded= loaded_version(selected.soname, &runtime_version);
   if (!read_installed_version(selected.soname, &installed_version,
                               &installed_sha256))
   {
@@ -1933,10 +2285,14 @@ static bool update(const std::string &name, std::string *error,
   if (installed_version == selected.version &&
       installed_sha256 == selected.sha256)
   {
-    *notice= selected.name + " " + selected.version +
-             " is already installed; no download or update was needed";
-    return true;
+    const bool restart= restart_required(selected.soname);
+    *notice= selected.name + " " + selected.version + " is already installed" +
+             (restart ? RESTART_NOTICE : "; no download or update was needed");
+    return restart || settle_backup(selected.soname, error);
   }
+  if (!require_released(selected.soname, error) ||
+      !settle_backup(selected.soname, error))
+    return false;
 
   /* Fetch and authenticate the replacement while the old plugin is live. */
   std::string data;
@@ -1950,20 +2306,54 @@ static bool update(const std::string &name, std::string *error,
   if (!decrypt_download(selected, &data, error))
     return false;
 
-  if (!lstat(backup_path.c_str(), &st) || errno != ENOENT)
+  /*
+    A storage engine is never unloaded for an update: its tables would fail
+    meanwhile, connections keep it in use, and its old code can stay mapped.
+    Only the files change, and the next start loads them, as mysql.plugin
+    keeps its plugins. So for any plugin in use, or that stays mapped.
+  */
+  Library_state state= library_state(selected.soname);
+  const bool was_loaded= state.loaded();
+  if (was_loaded && !state.engine && state.busy)
   {
-    *error= "A previous update backup exists; manual recovery is required";
-    return false;
+    flush_cached_tables();
+    state= library_state(selected.soname);
   }
-  if (was_loaded && !sql_soname("UNINSTALL", selected.soname, error))
-    return false;
-  /* The tool keeps the current files as a backup until commit. */
+  bool reload= was_loaded && !state.engine && !state.busy;
   std::string install_error, warnings;
+  if (reload)
+  {
+    if (!unload_library(selected.soname, error))
+      return false;
+    if (library_mapped(selected.soname))
+    {
+      reload= false;
+      if (!load_library(selected.soname, &install_error) ||
+          library_state(selected.soname).ready < state.ready)
+      {
+        *error=
+            "Update stopped, nothing was replaced, but " + selected.soname +
+            " could not be fully loaded again: restart MariaDB, then run "
+            "marina_install('" +
+            name + "')" + (install_error.empty() ? "" : ": " + install_error);
+        return false;
+      }
+    }
+  }
+  else if (was_loaded && !state.complete())
+  {
+    /*
+      A plugin missing from mysql.plugin would not be loaded at the next
+      start. When this fails, the new build may be what fixes it.
+    */
+    std::string ignored;
+    load_library(selected.soname, &ignored);
+  }
+  /* The tool keeps the current files as a backup until commit. */
   if (!tool_write("update", selected, data, &warnings, &install_error))
   {
     std::string reload_error;
-    bool reloaded=
-        !was_loaded || sql_soname("INSTALL", selected.soname, &reload_error);
+    bool reloaded= !reload || load_library(selected.soname, &reload_error);
     *error= "Update failed: " + install_error +
             (reloaded ? std::string(". The previous version is unchanged")
                       : ". WARNING: the previous version could not be "
@@ -1971,11 +2361,14 @@ static bool update(const std::string &name, std::string *error,
                             reload_error);
     return false;
   }
-  if (was_loaded && !sql_soname("INSTALL", selected.soname, &install_error))
+  if (!reload && library_mapped(selected.soname))
+    mapped_builds.emplace(selected.soname, installed_sha256);
+  if (reload && !load_library(selected.soname, &install_error))
   {
     std::string reload_error;
-    bool reloaded= tool_file_action("restore", selected.soname, &reload_error) &&
-                   sql_soname("INSTALL", selected.soname, &reload_error);
+    bool reloaded=
+        tool_file_action("restore", selected.soname, &reload_error) &&
+        load_library(selected.soname, &reload_error);
     *error= "Update failed: " + install_error +
             (reloaded ? std::string(". Previous version restored and loaded")
                       : ". WARNING: previous version could not be restored "
@@ -1983,14 +2376,18 @@ static bool update(const std::string &name, std::string *error,
                             reload_error);
     return false;
   }
-  if (!tool_file_action("commit", selected.soname, error))
+  /* Until the new build is loaded, its backup stays: see settle_backup(). */
+  const bool restart= was_loaded && !reload;
+  if (!restart && !tool_file_action("commit", selected.soname, error))
   {
     *error= "Plugin updated, but its backup could not be removed: " + *error;
     return false;
   }
   *notice= "Updated " + selected.name + " to " + selected.version;
   report_download("update", selected, installed_version);
-  *notice+= was_loaded ? " and loaded it" : " (it remains unloaded)";
+  *notice+= restart      ? RESTART_NOTICE
+            : was_loaded ? " and loaded it"
+                         : " (it remains unloaded)";
   if (!warnings.empty())
     *notice+= ". " + warnings;
   if (!selected.dependencies.empty())
@@ -2149,6 +2546,7 @@ static st_mysql_show_var repo_status[]= {
 
 struct Runtime_plugin_info
 {
+  size_t declared= 0, ready= 0;
   std::vector<std::string> versions;
   std::vector<std::string> types;
   std::vector<std::string> licenses;
@@ -2174,6 +2572,8 @@ static my_bool collect_runtime_plugin(THD *, plugin_ref ref, void *opaque)
   Runtime_plugin_info &info=
       (*static_cast<Runtime_plugin_map *>(opaque))[std::string(
           internal->plugin_dl->dl.str, internal->plugin_dl->dl.length)];
+  if (!info.ready++)
+    info.declared= declared_plugins(internal->plugin_dl);
 
   if (declaration->version_info && declaration->version_info[0])
     add_unique(&info.versions, declaration->version_info);
@@ -2205,18 +2605,6 @@ static my_bool collect_runtime_plugin(THD *, plugin_ref ref, void *opaque)
   else
     add_unique(&info.maturities, "unknown");
   return FALSE;
-}
-
-static std::string join(const std::vector<std::string> &items)
-{
-  std::string result;
-  for (const std::string &item : items)
-  {
-    if (!result.empty())
-      result+= ", ";
-    result+= item;
-  }
-  return result;
 }
 
 namespace Show
@@ -2253,7 +2641,7 @@ static ST_FIELD_INFO fields[]= {
     Column("TRUST", Varchar(16), NOT_NULL),
     Column("DECLARED_TRUST", Varchar(16), NOT_NULL),
     Column("FOUNDRY_BUILD", Varchar(3), NOT_NULL),
-    CEnd()};
+    Column("RESTART_REQUIRED", Varchar(3), NOT_NULL), CEnd()};
 }
 
 static int fill_table(THD *thd, TABLE_LIST *tables, COND *)
@@ -2289,29 +2677,30 @@ static int fill_table(THD *thd, TABLE_LIST *tables, COND *)
     const std::string origin=
         e.origin.empty() ? std::string()
                          : e.origin + " (" + e.origin_url + ")";
-    const std::string values[]= {e.name,
-                                 e.catalog,
-                                 origin,
-                                 e.repository,
-                                 e.version,
-                                 is_installed ? "YES" : "NO",
-                                 is_loaded ? "YES" : "NO",
-                                 installed_version,
-                                 is_installed && installed_build(e) ? "YES"
-                                                                    : "NO",
-                                 plugin_types,
-                                 license,
-                                 maturity,
-                                 e.description,
-                                 e.mariadb_version,
-                                 e.architecture,
-                                 e.soname,
-                                 e.download_url,
-                                 e.sha256,
-                                 e.archive_type,
-                                 e.archive_member,
-                                 e.dependencies,
-                                 compatible(e) ? "YES" : "NO"};
+    const std::string values[]= {
+        e.name,
+        e.catalog,
+        origin,
+        e.repository,
+        e.version,
+        is_installed ? "YES" : "NO",
+        is_loaded && loaded->second.ready == loaded->second.declared ? "YES"
+                                                                     : "NO",
+        installed_version,
+        is_installed && installed_build(e) ? "YES" : "NO",
+        plugin_types,
+        license,
+        maturity,
+        e.description,
+        e.mariadb_version,
+        e.architecture,
+        e.soname,
+        e.download_url,
+        e.sha256,
+        e.archive_type,
+        e.archive_member,
+        e.dependencies,
+        compatible(e) ? "YES" : "NO"};
     for (uint i= 0; i < array_elements(values); ++i)
       table->field[i]->store(values[i].data(), values[i].size(),
                              system_charset_info);
@@ -2326,7 +2715,8 @@ static int fill_table(THD *thd, TABLE_LIST *tables, COND *)
     }
     constexpr uint FIRST_STAFF_FIELD= array_elements(values) + 1;
     const std::string staff[]= {trust_of(e), e.trust,
-                                e.foundry_build == "yes" ? "YES" : "NO"};
+                                e.foundry_build == "yes" ? "YES" : "NO",
+                                restart_required(e.soname) ? "YES" : "NO"};
     for (uint i= 0; i < array_elements(staff); ++i)
       table->field[FIRST_STAFF_FIELD + i]->store(
           staff[i].data(), staff[i].size(), system_charset_info);
