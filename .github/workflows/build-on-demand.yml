@@ -1,0 +1,208 @@
+# Copyright (c) 2026 MariaDB Foundation
+# Copyright (c) 2026 Frederic Descamps
+# SPDX-License-Identifier: GPL-2.0-only
+
+# Manual build: pick the MariaDB versions, package formats and distributions
+# in the "Run workflow" form. Packages are uploaded as workflow artifacts; a
+# GitHub release is only published when the workflow is run on a v* tag.
+#
+# GitHub allows at most 25 inputs in a workflow_dispatch form.
+
+name: Build packages on demand
+
+on:
+  workflow_dispatch:
+    inputs:
+      # MariaDB versions
+      mariadb_11_4:
+        description: "MariaDB 11.4"
+        type: boolean
+        default: false
+      mariadb_11_8:
+        description: "MariaDB 11.8"
+        type: boolean
+        default: false
+      mariadb_12_3:
+        description: "MariaDB 12.3"
+        type: boolean
+        default: false
+      mariadb_13_1:
+        description: "MariaDB 13.1"
+        type: boolean
+        default: false
+      mariadb_13_2:
+        description: "MariaDB 13.2"
+        type: boolean
+        default: true
+      mariadb_extra:
+        description: "Other MariaDB versions or autobake build IDs (space-separated, e.g. 11.8.2 1234)"
+        type: string
+        default: ""
+
+      # Package formats
+      format_deb:
+        description: "Format: deb"
+        type: boolean
+        default: true
+      format_rpm:
+        description: "Format: rpm"
+        type: boolean
+        default: false
+      format_tgz:
+        description: "Format: tgz"
+        type: boolean
+        default: false
+      portable_tgz:
+        description: "tgz: build on AlmaLinux 8 so it loads on every newer distribution"
+        type: boolean
+        default: false
+
+      # Debian / Ubuntu (deb)
+      deb_jammy:
+        description: "deb: Ubuntu 22.04 (jammy)"
+        type: boolean
+        default: false
+      deb_noble:
+        description: "deb: Ubuntu 24.04 (noble)"
+        type: boolean
+        default: true
+      deb_resolute:
+        description: "deb: Ubuntu 26.04 (resolute)"
+        type: boolean
+        default: false
+      deb_stonking:
+        description: "deb: Ubuntu 26.10 (stonking)"
+        type: boolean
+        default: false
+      deb_bookworm:
+        description: "deb: Debian 12 (bookworm)"
+        type: boolean
+        default: false
+      deb_trixie:
+        description: "deb: Debian 13 (trixie)"
+        type: boolean
+        default: false
+      deb_sid:
+        description: "deb: Debian sid"
+        type: boolean
+        default: false
+
+      # AlmaLinux / Fedora (rpm)
+      alma_8:
+        description: "rpm: AlmaLinux 8"
+        type: boolean
+        default: false
+      alma_9:
+        description: "rpm: AlmaLinux 9"
+        type: boolean
+        default: false
+      alma_10:
+        description: "rpm: AlmaLinux 10"
+        type: boolean
+        default: false
+      fedora_43:
+        description: "rpm: Fedora 43"
+        type: boolean
+        default: false
+      fedora_44:
+        description: "rpm: Fedora 44"
+        type: boolean
+        default: false
+      fedora_45:
+        description: "rpm: Fedora 45"
+        type: boolean
+        default: false
+
+      # Tests
+      run_mtr:
+        description: "Run the marina MTR suite (on the Ubuntu 24.04 runner build)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  # Turn the checkboxes into the whitespace-separated lists the reusable
+  # workflow expects, dropping distributions whose format is not selected.
+  options:
+    runs-on: ubuntu-24.04
+    outputs:
+      mariadb_versions: ${{ steps.lists.outputs.mariadb_versions }}
+      package_formats: ${{ steps.lists.outputs.package_formats }}
+      deb_distributions: ${{ steps.lists.outputs.deb_distributions }}
+      almalinux_version: ${{ steps.lists.outputs.almalinux_version }}
+      fedora_versions: ${{ steps.lists.outputs.fedora_versions }}
+    steps:
+      - id: lists
+        name: Build the option lists
+        env:
+          IN: ${{ toJSON(inputs) }}
+        run: |
+          python3 - <<'PYTHON'
+          import json, os
+          i = json.loads(os.environ['IN'])
+          on = lambda k: i.get(k) in (True, 'true')
+          def pick(prefix, values):
+              return [v for v in values if on(prefix + v.replace('.', '_'))]
+
+          versions = pick('mariadb_', ['11.4', '11.8', '12.3', '13.1', '13.2'])
+          for v in (i.get('mariadb_extra') or '').split():
+              if v not in versions:
+                  versions.append(v)
+          formats = pick('format_', ['deb', 'rpm', 'tgz'])
+          debs = pick('deb_', ['jammy', 'noble', 'resolute', 'stonking', 'bookworm', 'trixie', 'sid'])
+          almas = pick('alma_', ['8', '9', '10'])
+          fedoras = pick('fedora_', ['43', '44', '45'])
+
+          errors = []
+          if not versions:
+              errors.append('Select at least one MariaDB version')
+          if not formats:
+              errors.append('Select at least one package format')
+          if 'deb' in formats and not debs:
+              errors.append('deb is selected: select at least one Debian/Ubuntu distribution')
+          if 'rpm' in formats and not almas and not fedoras:
+              errors.append('rpm is selected: select at least one AlmaLinux/Fedora version')
+          for e in errors:
+              print('::error::' + e)
+          if errors:
+              raise SystemExit(1)
+
+          # Distributions of a format that is not built are ignored.
+          if 'deb' not in formats:
+              debs = []
+          if 'rpm' not in formats:
+              almas, fedoras = [], []
+
+          out = {
+              'mariadb_versions': ' '.join(versions),
+              'package_formats': ' '.join(formats),
+              'deb_distributions': ' '.join(debs),
+              'almalinux_version': ' '.join(almas),
+              'fedora_versions': ' '.join(fedoras),
+          }
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              for k, v in out.items():
+                  f.write(f'{k}={v}\n')
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
+              f.write('### Selected builds\n\n| Option | Value |\n|---|---|\n')
+              for k, v in out.items():
+                  f.write(f'| {k} | {v or "-"} |\n')
+          PYTHON
+
+  build:
+    needs: options
+    uses: lefred/mariadb-plugin-ci/.github/workflows/build-plugin-new.yml@v1
+    with:
+      mariadb_versions: ${{ needs.options.outputs.mariadb_versions }}
+      package_formats: ${{ needs.options.outputs.package_formats }}
+      portable_tgz: ${{ inputs.portable_tgz }}
+      deb_distributions: ${{ needs.options.outputs.deb_distributions }}
+      almalinux_version: ${{ needs.options.outputs.almalinux_version }}
+      fedora_versions: ${{ needs.options.outputs.fedora_versions }}
+      test_suites: ${{ inputs.run_mtr && 'marina' || '' }}
+      extra_packages_deb: libcurl4-openssl-dev libarchive-dev
+      extra_packages_rpm: libcurl-devel libarchive-devel openssl-devel
+      parallel: "4"
+      allow_partial_release: true
